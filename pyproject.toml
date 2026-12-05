@@ -25,6 +25,8 @@ dependencies = [
     # The SandboxEnvironment contract this package implements, including the
     # keyword-only `user` argument on read_file and write_file.
     "inspect_ai>=0.3.295,<0.4",
+    # Cancel scopes and shielding for the session core (DESIGN.md, 7.7).
+    "anyio>=4.14.2,<5",
     # Claims, warm pools, and the generated sandboxd stubs for the router.
     "k8s-agent-sandbox[async,grpc]>=1.0.13,<2",
     # Pod-exec transport: kubeconfig, credentials and the exec websocket.

@@ -1,0 +1,64 @@
+"""The transport interface (DESIGN.md, section 3).
+
+A transport runs the fixed argv ``[launcher_path, "serve"]`` in the task
+container without a PTY and exposes the process as byte streams. It adds no
+caller data to the argv, the launch environment or the request URL, and it
+interprets none of the bytes: users, environment, working directory,
+timeouts, process cleanup and file semantics live in the launcher and the
+session core, so every transport behaves the same way.
+"""
+
+from __future__ import annotations
+
+import abc
+
+
+class TransportStartError(Exception):
+    """The launcher process was not started, so nothing reached it."""
+
+
+class LauncherProcess(abc.ABC):
+    """One running ``launcher serve`` process."""
+
+    @abc.abstractmethod
+    async def send(self, data: bytes) -> None:
+        """Write one fragment, at most ``Transport.max_fragment`` bytes, to stdin.
+
+        The core bounds the time and never cancels a send part way: an
+        interrupted send leaves the stream in an unknown state.
+        """
+
+    @abc.abstractmethod
+    async def close_input(self) -> None:
+        """Close the launcher's stdin."""
+
+    @abc.abstractmethod
+    async def receive(self) -> bytes:
+        """Return the next stdout bytes, or ``b""`` at end of stream."""
+
+    @abc.abstractmethod
+    async def receive_stderr(self) -> bytes:
+        """Return the next stderr bytes, or ``b""`` at end of stream."""
+
+    @abc.abstractmethod
+    async def wait(self) -> int | None:
+        """Wait for the exit status, or ``None`` if the transport cannot know it."""
+
+    @abc.abstractmethod
+    async def abort(self) -> None:
+        """Tear the session down. Idempotent; must not raise or block for long."""
+
+
+class Transport(abc.ABC):
+    """Starts launcher sessions in one task container."""
+
+    #: The largest fragment ``LauncherProcess.send`` accepts.
+    max_fragment: int = 256 * 1024 + 5
+
+    @abc.abstractmethod
+    async def start(self) -> LauncherProcess:
+        """Start ``[launcher_path, "serve"]``.
+
+        Raises ``TransportStartError`` when the process definitely did not
+        start; any other exception leaves that unknown.
+        """
