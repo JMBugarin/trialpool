@@ -1,0 +1,262 @@
+//go:build linux
+
+package itest
+
+import (
+	"bytes"
+	"crypto/rand"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/JMBugarin/trialpool/launcher/internal/proto"
+)
+
+func TestConnectPTY(t *testing.T) {
+	o := run(t, proto.ModeConnect, spec{
+		argv:    []string{"/bin/sh", "-c", "tty; stty size; test -t 0 && test -t 1 && test -t 2 && echo tty-ok"},
+		winsize: &proto.WinSize{Cols: 80, Rows: 24},
+	}, runOpts{})
+	wantExit(t, o, 0)
+	out := o.out.String()
+	if !strings.Contains(out, "/dev/pts/") || !strings.Contains(out, "24 80") || !strings.Contains(out, "tty-ok") {
+		t.Fatalf("output %q", out)
+	}
+	if o.errb.Len() != 0 {
+		t.Fatalf("connect emitted ERR %q", o.errb.String())
+	}
+}
+
+func TestConnectInteractive(t *testing.T) {
+	h := startServe(t, serveOpts{})
+	h.mustReady(proto.ModeConnect, "", false)
+	h.send(proto.FrameHeader, header(spec{argv: []string{"/bin/sh"}, winsize: &proto.WinSize{Cols: 80, Rows: 24}}))
+	if f := h.next(10 * time.Second); f.Type != proto.FrameStarted {
+		t.Fatalf("want STARTED, got 0x%02x", f.Type)
+	}
+	var out strings.Builder
+	waitFor := func(s string) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for !strings.Contains(out.String(), s) {
+			f := h.next(time.Until(deadline))
+			if f.Type != proto.FrameOut {
+				t.Fatalf("want OUT, got 0x%02x (output %q)", f.Type, out.String())
+			}
+			out.WriteString(string(f.Payload))
+		}
+	}
+	if err := h.sendData([]byte("stty size\n"), 64); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("24 80")
+	h.send(proto.FrameResize, proto.WinSize{Cols: 132, Rows: 43}.Bytes())
+	if err := h.sendData([]byte("stty size; exit 5\n"), 64); err != nil {
+		t.Fatal(err)
+	}
+	o := h.collect(10*time.Second, nil)
+	out.WriteString(o.out.String())
+	wantExit(t, o, 5)
+	if !strings.Contains(out.String(), "43 132") {
+		t.Fatalf("output %q", out.String())
+	}
+}
+
+func TestConnectHostEOFCancels(t *testing.T) {
+	o := run(t, proto.ModeConnect, spec{argv: []string{"/bin/sh"}, winsize: &proto.WinSize{Cols: 80, Rows: 24}}, runOpts{
+		during: func(h *host, _ uint32) { h.closeInput() },
+	})
+	wantStatus(t, o, proto.StatusCancelled)
+	wantVerified(t, o)
+}
+
+func TestProbe(t *testing.T) {
+	o := run(t, proto.ModeProbe, spec{workdir: "/tmp"}, runOpts{user: "tpuser"})
+	wantStatus(t, o, proto.StatusOK)
+	p := o.res.Probe
+	if o.started || p == nil || p.UID != 1001 || p.GID != 1001 || !slices.Equal(p.Groups, []uint32{1001, 1500}) ||
+		!p.NoNewPrivs || p.Arch != runtime.GOARCH || p.Release == "" || o.res.Effects != proto.EffectsNone {
+		t.Fatalf("probe %s", describe(o.res))
+	}
+	o = run(t, proto.ModeProbe, spec{workdir: "/root"}, runOpts{user: "nobody"})
+	wantError(t, o, proto.KindCwd, 13, proto.EffectsNone)
+}
+
+func TestProbeRejectsInput(t *testing.T) {
+	h := startServe(t, serveOpts{})
+	h.mustReady(proto.ModeProbe, "", false)
+	h.send(proto.FrameHeader, header(spec{}))
+	h.send(proto.FrameData, []byte("x"))
+	r := h.result(10 * time.Second)
+	// The probe may finish before the DATA is read; either way it ends.
+	if r.Status != proto.StatusOK && !(r.Status == proto.StatusError && r.Error.Kind == proto.KindProtocol) {
+		t.Fatalf("result %s", describe(r))
+	}
+}
+
+func TestInstanceMismatch(t *testing.T) {
+	h := startServe(t, serveOpts{})
+	h.hello()
+	var other [32]byte
+	rand.Read(other[:])
+	h.send(proto.FrameBind, bindPayload(proto.ModeExec, "", false, other))
+	r := h.result(10 * time.Second)
+	if r.Status != proto.StatusError || r.Error.Kind != proto.KindInstanceMismatch || r.Effects != proto.EffectsNone ||
+		r.Op == nil || *r.Op != "exec" {
+		t.Fatalf("result %s", describe(r))
+	}
+}
+
+// preHeaderCase sends frames after HELLO and expects one RESULT with no
+// READY before it unless ready is set.
+type preHeaderCase struct {
+	name  string
+	ready bool // complete BIND first
+	send  func(h *host)
+	check func(t *testing.T, r *proto.Result)
+}
+
+func badheader(op string) func(t *testing.T, r *proto.Result) {
+	return func(t *testing.T, r *proto.Result) {
+		t.Helper()
+		if r.Status != proto.StatusError || r.Error.Kind != proto.KindBadHeader || r.Effects != proto.EffectsNone || r.Cleanup != nil {
+			t.Fatalf("result %s", describe(r))
+		}
+		if (op == "") != (r.Op == nil) || (r.Op != nil && *r.Op != op) {
+			t.Fatalf("op in %s, want %q", describe(r), op)
+		}
+	}
+}
+
+func cancelled(op string) func(t *testing.T, r *proto.Result) {
+	return func(t *testing.T, r *proto.Result) {
+		t.Helper()
+		c := r.Cleanup
+		if r.Status != proto.StatusCancelled || r.Effects != proto.EffectsNone || c == nil || !c.Verified ||
+			c.Survivors == nil || *c.Survivors != 0 {
+			t.Fatalf("result %s", describe(r))
+		}
+		if (op == "") != (r.Op == nil) || (r.Op != nil && *r.Op != op) {
+			t.Fatalf("op in %s, want %q", describe(r), op)
+		}
+	}
+}
+
+func TestPreHeaderOutcomes(t *testing.T) {
+	cases := []preHeaderCase{
+		{name: "header-before-bind", send: func(h *host) { h.send(proto.FrameHeader, header(spec{argv: []string{"true"}})) }, check: badheader("")},
+		{name: "unknown-bind-tag", send: func(h *host) {
+			h.send(proto.FrameBind, proto.NewBuilder().U8(proto.TagMode, proto.ModeExec).Raw(0x7f, nil).Bytes())
+		}, check: badheader("exec")},
+		{name: "bind-bad-mode", send: func(h *host) {
+			h.send(proto.FrameBind, bindPayload(9, "", false, rootIns))
+		}, check: badheader("")},
+		{name: "bind-missing-nnp", send: func(h *host) {
+			h.send(proto.FrameBind, proto.NewBuilder().U8(proto.TagMode, proto.ModeRead).Raw(proto.TagInstance, rootIns[:]).Bytes())
+		}, check: badheader("read")},
+		{name: "bind-oversize", send: func(h *host) { h.sendRaw(proto.Encode(proto.FrameBind, make([]byte, proto.MaxBind+1))) }, check: badheader("")},
+		{name: "bind-truncated", send: func(h *host) {
+			h.sendRaw(proto.Encode(proto.FrameBind, bindPayload(proto.ModeExec, "", false, rootIns))[:10])
+			h.closeInput()
+		}, check: badheader("")},
+		{name: "cancel-before-bind", send: func(h *host) { h.send(proto.FrameCancel, nil) }, check: cancelled("")},
+		{name: "eof-before-bind", send: func(h *host) { h.closeInput() }, check: cancelled("")},
+		{name: "data-instead-of-header", ready: true, send: func(h *host) { h.send(proto.FrameData, []byte("x")) }, check: badheader("exec")},
+		{name: "end-instead-of-header", ready: true, send: func(h *host) { h.send(proto.FrameEnd, nil) }, check: badheader("exec")},
+		{name: "second-bind", ready: true, send: func(h *host) { h.send(proto.FrameBind, bindPayload(proto.ModeExec, "", false, rootIns)) }, check: badheader("exec")},
+		{name: "header-missing-budget", ready: true, send: func(h *host) {
+			h.send(proto.FrameHeader, proto.NewBuilder().Str(proto.TagWorkdir, "/").Str(proto.TagArgv, "true").Bytes())
+		}, check: badheader("exec")},
+		{name: "header-timeout-not-inside-budget", ready: true, send: func(h *host) {
+			h.send(proto.FrameHeader, header(spec{argv: []string{"true"}, timeoutMS: 5000, budgetMS: 5000}))
+		}, check: badheader("exec")},
+		{name: "header-relative-workdir", ready: true, send: func(h *host) {
+			h.send(proto.FrameHeader, header(spec{argv: []string{"true"}, workdir: "tmp"}))
+		}, check: badheader("exec")},
+		{name: "header-trailing-byte", ready: true, send: func(h *host) {
+			h.send(proto.FrameHeader, append(header(spec{argv: []string{"true"}}), 0))
+		}, check: badheader("exec")},
+		{name: "header-truncated", ready: true, send: func(h *host) {
+			h.sendRaw(proto.Encode(proto.FrameHeader, header(spec{argv: []string{"true"}}))[:12])
+			h.closeInput()
+		}, check: badheader("exec")},
+		{name: "cancel-after-ready", ready: true, send: func(h *host) { h.send(proto.FrameCancel, nil) }, check: cancelled("exec")},
+		{name: "eof-after-ready", ready: true, send: func(h *host) { h.closeInput() }, check: cancelled("exec")},
+		{name: "unknown-frame-type", send: func(h *host) { h.sendRaw([]byte{0x7e, 0, 0, 0, 0}) }, check: badheader("")},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := startServe(t, serveOpts{})
+			if c.ready {
+				h.mustReady(proto.ModeExec, "", false)
+			} else {
+				h.hello()
+			}
+			c.send(h)
+			r := h.result(15 * time.Second)
+			c.check(t, r)
+			if bytes.Contains(h.frameLog(), []byte{proto.FrameStarted}) {
+				t.Fatal("STARTED before a valid HEADER")
+			}
+		})
+	}
+}
+
+func protocolError(t *testing.T, o *outcome) {
+	t.Helper()
+	wantError(t, o, proto.KindProtocol, 0, proto.EffectsPossible)
+	if o.res.Cleanup == nil {
+		t.Fatalf("no containment after a protocol fault: %s", describe(o.res))
+	}
+}
+
+func TestPostHeaderViolations(t *testing.T) {
+	cases := map[string]func(h *host, pid uint32){
+		"credit-overflow": func(h *host, _ uint32) {
+			big := make([]byte, proto.MaxData)
+			for i := 0; i < 5; i++ {
+				h.sendErr(proto.FrameData, big)
+			}
+		},
+		"data-after-end": func(h *host, _ uint32) {
+			h.send(proto.FrameEnd, nil)
+			h.send(proto.FrameData, []byte("x"))
+		},
+		"second-end": func(h *host, _ uint32) {
+			h.send(proto.FrameEnd, nil)
+			h.send(proto.FrameEnd, nil)
+		},
+		"resize-in-exec": func(h *host, _ uint32) { h.send(proto.FrameResize, proto.WinSize{Cols: 1, Rows: 1}.Bytes()) },
+		"empty-data":     func(h *host, _ uint32) { h.sendRaw([]byte{proto.FrameData, 0, 0, 0, 0}) },
+		"header-again":   func(h *host, _ uint32) { h.send(proto.FrameHeader, header(spec{argv: []string{"true"}})) },
+		"mid-frame-eof": func(h *host, _ uint32) {
+			h.sendRaw([]byte{proto.FrameData, 0, 0, 0, 9, 'x'})
+			h.closeInput()
+		},
+	}
+	for name, during := range cases {
+		t.Run(name, func(t *testing.T) {
+			o := run(t, proto.ModeExec, spec{argv: []string{"sleep", "1000"}}, runOpts{noEnd: true, during: during})
+			protocolError(t, o)
+			wantVerified(t, o)
+		})
+	}
+}
+
+func TestBindDeadline(t *testing.T) {
+	if testing.Short() {
+		t.Skip("30 s phase budget")
+	}
+	h := startServe(t, serveOpts{})
+	h.hello()
+	start := time.Now()
+	r := h.result(45 * time.Second)
+	if el := time.Since(start); el < 29*time.Second || el > 40*time.Second {
+		t.Fatalf("BIND budget expired after %v", el)
+	}
+	if r.Status != proto.StatusError || r.Effects != proto.EffectsNone {
+		t.Fatalf("result %s", describe(r))
+	}
+}
