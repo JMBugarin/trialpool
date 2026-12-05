@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Inspect
+logs/
+
+# Local configuration and secrets
+.env
+.envrc
+*.local.yaml
+kubeconfig*
+
+# Benchmark scratch output (published results are committed under benchmarks/results/)
+benchmarks/tmp/
+
+# OS and editors
+.DS_Store
+.idea/
+.vscode/

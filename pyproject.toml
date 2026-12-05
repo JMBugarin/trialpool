@@ -1,0 +1,97 @@
+[build-system]
+requires = ["setuptools>=77", "setuptools_scm>=8"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trialpool"
+dynamic = ["version"]
+description = "Inspect AI sandbox provider backed by agent-sandbox warm pools on Kubernetes"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
+dependencies = [
+    # The SandboxEnvironment contract this package implements, including the
+    # keyword-only `user` argument on read_file and write_file.
+    "inspect_ai>=0.3.295,<0.4",
+    # Claims, warm pools and the sandbox-router transport.
+    "k8s-agent-sandbox[async,grpc]>=1.0.13,<2",
+    "pydantic>=2",
+    "pyyaml>=6",
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest>=8",
+    "pytest-asyncio>=1.0",
+]
+dev = [
+    "trialpool[test]",
+    "mypy>=1.15",
+    "ruff>=0.12",
+    "types-PyYAML",
+]
+
+[project.urls]
+Homepage = "https://github.com/JMBugarin/trialpool"
+Issues = "https://github.com/JMBugarin/trialpool/issues"
+
+# Inspect discovers sandbox providers through this entry point group.
+[project.entry-points.inspect_ai]
+trialpool = "trialpool._registry"
+
+[tool.setuptools_scm]
+fallback_version = "0.0.0"
+
+[tool.setuptools.packages.find]
+include = ["trialpool*"]
+exclude = ["tests*"]
+
+[tool.setuptools.package-data]
+trialpool = ["py.typed"]
+
+[tool.setuptools.exclude-package-data]
+"*" = ["test/*", "tests/*", "*/test/*", "*/tests/*", "test_*.py", "*_test.py"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests/unit"]
+markers = [
+    "e2e: needs a Kubernetes cluster with agent-sandbox installed",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "ASYNC", "S", "PT"]
+ignore = [
+    # Shell scripts are built from fixed fragments and quoted arguments.
+    "S604",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S108"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+packages = ["trialpool"]
+
+[[tool.mypy.overrides]]
+module = ["kubernetes_asyncio.*", "k8s_agent_sandbox.*", "grpc.*"]
+ignore_missing_imports = true
