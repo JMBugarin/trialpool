@@ -209,13 +209,14 @@ func (r *Result) Encode() ([]byte, error) {
 	return b, nil
 }
 
-// DecodeResult parses a RESULT strictly: exact keys, no duplicates, correct
-// types and consistent values.
+// DecodeResult parses a RESULT strictly: exact keys, no duplicates, null only
+// where the document allows it, correct types and consistent values.
 func DecodeResult(p []byte) (*Result, error) {
 	if !utf8.Valid(p) {
 		return nil, fmt.Errorf("RESULT is not UTF-8")
 	}
-	if err := checkKeys(p, []string{"v", "op", "status", "exit_code", "signal", "effects", "error", "cleanup", "probe"}); err != nil {
+	if err := checkKeys(p, []string{"v", "op", "status", "exit_code", "signal", "effects", "error", "cleanup", "probe"},
+		"op", "exit_code", "signal", "error", "cleanup", "probe"); err != nil {
 		return nil, err
 	}
 	var raw map[string]json.RawMessage
@@ -223,12 +224,12 @@ func DecodeResult(p []byte) (*Result, error) {
 		return nil, err
 	}
 	if e := raw["error"]; !isNull(e) {
-		if err := checkKeys(e, []string{"kind", "errno", "syscall"}); err != nil {
+		if err := checkKeys(e, []string{"kind", "errno", "syscall"}, "errno", "syscall"); err != nil {
 			return nil, fmt.Errorf("error: %w", err)
 		}
 	}
 	if c := raw["cleanup"]; !isNull(c) {
-		if err := checkKeys(c, []string{"verified", "survivors"}); err != nil {
+		if err := checkKeys(c, []string{"verified", "survivors"}, "survivors"); err != nil {
 			return nil, fmt.Errorf("cleanup: %w", err)
 		}
 	}
@@ -252,8 +253,9 @@ func DecodeResult(p []byte) (*Result, error) {
 func isNull(m json.RawMessage) bool { return m == nil || string(bytes.TrimSpace(m)) == "null" }
 
 // checkKeys requires p to be a JSON object with exactly the given keys, each
-// once.
-func checkKeys(p []byte, want []string) error {
+// once. Only the keys in nullable may be null: encoding/json would otherwise
+// decode null into a non-pointer field as its zero value.
+func checkKeys(p []byte, want []string, nullable ...string) error {
 	dec := json.NewDecoder(bytes.NewReader(p))
 	t, err := dec.Token()
 	if err != nil {
@@ -276,9 +278,12 @@ func checkKeys(p []byte, want []string) error {
 			return fmt.Errorf("unknown key %q", k)
 		}
 		seen[k] = true
-		var skip json.RawMessage
-		if err := dec.Decode(&skip); err != nil {
+		var v json.RawMessage
+		if err := dec.Decode(&v); err != nil {
 			return err
+		}
+		if isNull(v) && !slices.Contains(nullable, k) {
+			return fmt.Errorf("key %q is null", k)
 		}
 	}
 	if _, err := dec.Token(); err != nil {

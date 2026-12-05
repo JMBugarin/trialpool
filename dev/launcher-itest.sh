@@ -1,6 +1,8 @@
 #!/bin/sh
 # Run the launcher's unit and Linux integration tests as root in a throwaway
-# container. Extra arguments go to `go test` (for example -run TestExec).
+# container. The whole repository is mounted read-only, because the codec tests
+# read the shared TPL/1 vectors in tests/vectors. Extra arguments go to
+# `go test` (for example -run TestExec).
 #
 #   dev/launcher-itest.sh                     # host Docker
 #   DOCKER_CONTEXT=colima dev/launcher-itest.sh
@@ -15,12 +17,12 @@ runtime=${DOCKER_RUNTIME:+--runtime=$DOCKER_RUNTIME}
 
 # shellcheck disable=SC2086 # $runtime is empty or one word
 exec docker run --rm $runtime \
-  -v "$root/launcher":/src:ro \
+  -v "$root":/src:ro \
   -v trialpool-gomod:/go/pkg/mod \
   -v trialpool-gocache:/root/.cache/go-build \
   -e TRIALPOOL_LAUNCHER_ITEST=1 \
   -e TRIALPOOL_ITEST_RACE="$race" \
   -e GOFLAGS=-buildvcs=false \
-  -w /src \
+  -w /src/launcher \
   "$image" \
   sh -c 'go vet ./... && go test -count=1 "$@" ./...' sh "$@"

@@ -2,6 +2,7 @@
 
 import inspect
 from importlib.metadata import entry_points
+from typing import Literal
 
 import pytest
 
@@ -38,7 +39,7 @@ def test_exec_user_is_named_with_default() -> None:
 
 
 @pytest.mark.parametrize("operation", ["read_file", "write_file"])
-def test_inspect_sees_file_user_support(operation: str) -> None:
+def test_inspect_sees_file_user_support(operation: Literal["read_file", "write_file"]) -> None:
     env = object.__new__(TrialpoolSandboxEnvironment)
     assert env._supports_file_user(operation)
 
