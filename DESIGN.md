@@ -12,13 +12,15 @@ one of the two, and changes to the hard requirements need a design review.
 ## 1. Hard requirements
 
 1. **Two transports behind one internal interface.**
-   - `pod-exec`: the Kubernetes pod exec API. It works with any unmodified
-     OCI image, including images with no shell, and it needs no daemon.
+   - `pod-exec`: the Kubernetes pod exec API. The target is any unmodified
+     OCI image, including images with no shell, without a daemon. Section 4
+     records the supported Linux matrix and template prerequisites.
      Commands run through the Trialpool launcher, a static binary that the
      pod template adds with an init container and a read-only volume
-     (section 4). The task image itself is not changed.
-   - `sandbox-router`: sandboxd's gRPC process API through the agent-sandbox
-     router (`sandbox-router-svc`), reached through a tunnel to the router
+     (section 4). The task image itself is unchanged.
+   - `sandbox-router`: sandboxd's gRPC process API using
+     `k8s-agent-sandbox[async,grpc]` through the agent-sandbox router
+     (`sandbox-router-svc`), reached through a tunnel to the router
      Service, the router Service's cluster DNS name, or a Gateway. Every RPC
      carries `X-Sandboxd-Token` and router authentication (section 10).
    - Neither transport port-forwards to, or dials, a sandbox pod. Tunnel
@@ -108,7 +110,9 @@ those sources. Re-check every fact on a version bump.
     with `write_file` plus three `exec` calls (`chmod`, the script, `rm`).
   - Inspect's own setup and privileged helpers launch `/bin/sh` by absolute
     path. A shell-less image therefore cannot use setup scripts, even though
-    Trialpool needs no shell.
+    Trialpool needs no shell. The root-access probe may record an ambiguous
+    verdict on this image; Inspect still returns the environment for
+    direct exec and file calls.
   - `sample_active()` exposes `run_id`, `eval_id` (one per task instance),
     the sample (with its `id`) and `epoch`. Inspect's direct conformance
     runner calls providers with no active sample.
@@ -153,7 +157,7 @@ from `util/_sandbox/docker/`:
 - The exec API takes no env, cwd or user, and the command travels in the
   URL.
 - Channels: 0 stdin, 1 stdout, 2 stderr, 3 a `metav1.Status` (success, or a
-  failure whose `NonZeroExitCode` cause carries the exit code), 4 resize.
+  failure with reason `NonZeroExitCode` and an `ExitCode` cause), 4 resize.
 - `v5.channel.k8s.io` adds a stdin half-close (API server 1.30 and later).
   `v4.channel.k8s.io` has none.
 - `kubernetes_asyncio` 36's `WsApiClient` sets a raw v4 header and does not
@@ -204,7 +208,8 @@ from `util/_sandbox/docker/`:
     explicit EOF. `SendSignal` sends `SIGINT`, `SIGTERM` or `SIGKILL`.
     Non-PTY processes get pipes.
   - `Start` puts the process in a new process group, and SIGKILLs that group
-    when the RPC's context ends.
+    when the RPC's context ends, then walks descendants and attempts a
+    direct PID kill.
   - The default working directory is `--root-dir` (default `/workspace`). A
     requested cwd must stay under it.
   - It listens on `0.0.0.0`. Authentication is on only with
@@ -243,7 +248,7 @@ from `util/_sandbox/docker/`:
 Inspect task ──► TrialpoolSandboxEnvironment                  provider.py
                    │  contract, limits, error mapping, telemetry
                    ├──► Lifecycle      claims, warm evidence,     lifecycle.py
-                   │                   run lease, gc
+                   │                   holder leases, gc
                    └──► SandboxCore    launcher protocol client   core.py, protocol.py
                           │  one byte-stream session per operation
                           ▼
@@ -264,569 +269,719 @@ behave the same way by construction and are tested with the same suites.
 
 ## 4. The launcher
 
-**What it is.** A static Go binary (no cgo; `linux/amd64` and `linux/arm64`;
-about 2 MB), built from `launcher/` in this repository and published as the
-`trialpool-launcher` image (`FROM scratch`), referenced by digest.
+A static Go binary (no cgo, Linux amd64 and arm64) is copied by a
+digest-pinned init container into a read-only task-container mount backed by
+an `emptyDir` with a 64 MiB limit. The installer verifies the copy and
+sets mode 0555. The trusted renderer uses `launcher_path` (default
+`/.trialpool/launcher`) for installation, validation, bootstrap and both
+transports' argv. Validate the actual mount, installer image and absolute
+path on the template and bound Pod. Hardened containers lack the
+capabilities and host mounts needed to alter the mount.
 
-**Delivery.** The same pattern as sandboxd's topology B and Tekton's
-entrypoint injection. The SandboxTemplate's pod template adds:
+**Image and working directory.** Use a digest-pinned runnable Linux image
+on a supported architecture. Resolve its OCI config for that architecture
+at template render time. Write an explicit, absolute task-container
+`workingDir` to the template, taking a template override first, then OCI
+`Config.WorkingDir`, then `/` for an empty OCI setting. Persist the resolved
+value in the immutable deployment revision. The sample's `WORKDIR` is
+`EnvironmentSpec.working_dir` if supplied, otherwise that value. Validate the
+base directory exists in the probe as the default user. Absolute caller
+paths keep their meaning. Relative paths and relative `exec.cwd` resolve
+against `WORKDIR`. Never read PID 1's current directory to derive it.
 
-- an `emptyDir` volume named `trialpool` (`sizeLimit: 64Mi`);
-- an init container from the launcher image, pinned by digest, that runs
-  `/launcher install /.trialpool/launcher`, which copies the binary with mode
-  0555 and verifies the copy byte for byte;
-- a read-only mount of that volume at `/.trialpool` in every task container
-  that Trialpool talks to.
+**Startup and container incarnation.** The trusted template starts
+`[launcher_path, "boot", "--", ...entrypoint]` as PID 1. For pod-exec,
+resolve the normal image/template entrypoint and args at render time and
+preserve them byte for byte as `entrypoint`. Escape kubelet variable
+interpolation in the rendered argv. The bootstrap execs the program in
+the configured startup directory. For router mode, the
+entrypoint is sandboxd from its topology B binary injection, with the
+pinned flags in section 10. The image's program is runnable via launcher
+`exec` or configured `connect_argv`. A task that needs a continuously
+running image service in router mode must provision that startup in its
+template. Pod-exec has no resident Trialpool daemon and needs a live
+container; an image that exits immediately needs a template startup
+override. Neither mode needs a shell in the image.
 
-The task image is unchanged and needs no shell, coreutils, `timeout`,
-`setpriv`, `runuser` or `su`. `deploy/launcher/` ships this as a kustomize
-component. `task_init` reads each configured pool's SandboxTemplate and fails
-with a configuration error if the volume, the init container (with the
-expected image digest) or the mount is missing. The probe (section 5.6) then
-confirms the binary and its protocol version in each running pod. The
-launcher path is configurable (`launcher_path`).
+Before exec, `boot` publishes 32 bytes from the kernel random source in
+`/.trialpool-instance/nonce` by exclusive creation (directory 0700, file
+0400, owned by the container startup identity). This path is in the
+container's private, writable OCI root layer, with no volume mount at the
+path or any ancestor. It must be absent in the image, and each container
+restart must get a fresh writable layer. Validate these prerequisites and
+refuse a preexisting path, a symlink, a short record or an inaccessible
+record. The serve process reads it as the container identity. Pod UID is
+supplied by a protected Downward API volume and container name by the
+trusted template. The launcher computes the instance bytes as
+`SHA256(UTF-8(pod UID) || 0x00 || UTF-8(container name) || 0x00 || nonce)`.
+Hardened mode keeps boot and serve privileged relative to the agent, so the
+agent cannot replace the record. Contract-mode templates starting natively
+as non-root need an equivalent private writable root-layer location
+provisioned by the template runtime for that UID, with the location fixed
+in the trusted bootstrap and serve deployment configuration. The
+contract profile is for trusted workloads.
 
-**Router transport.** The same template also uses topology B for sandboxd,
-which starts the launcher as the command of every process it runs
-(section 10).
-
-**Why a launcher instead of a shell bootstrap.** An earlier design drove a
-POSIX shell script with the image's own tools. Each of these broke it:
-- BusyBox `timeout` signals only its child, so background children survive;
-- util-linux `su -c` and `runuser -c` start a new session, outside any outer
-  timeout's process group;
-- BusyBox `setpriv` cannot change UIDs;
-- launch-time errors arrive after any "ready" marker;
-- write errors come from shell redirections that have no typed channel;
-- images with no shell cannot run it at all.
-
-**Integrity.** The volume is read-only in the task container and the binary
-is root-owned, so neither the agent nor container root (which lacks
-`CAP_SYS_ADMIN` to remount) can replace it.
+The owner's broad unmodified-OCI requirement is met for supported runnable
+Linux images with this template wiring, including shell-less images. The
+template needs the mount, bootstrap and instance-state prerequisites above.
+Images for other OS/architectures or templates providing no writable
+per-incarnation state are outside the implemented matrix. Inspect's
+shell-based setup scripts still require a shell in the image (section 2.1).
 
 ## 5. Launcher protocol (TPL/1)
 
 ### 5.1 Invocation
 
-The argv is constant: `/.trialpool/launcher serve`. Nothing call-specific
-goes in argv or the exec URL. The launcher inherits the container's
-environment: from the kubelet for pod-exec, and from sandboxd for the router,
-which passes its own environment through.
+Both transports start `[launcher_path, "serve"]` in non-PTY mode.
+No caller data goes in launcher argv, transport launch env or the exec URL.
+The launcher inherits the task container's environment. In router mode the
+daemon inherits it and passes it through with an empty `env_vars`.
 
-### 5.2 Framing
+### 5.2 Frames
 
-Both directions carry frames of the form `type (1 byte) | length (4 bytes,
-big-endian) | payload`. A payload is at most 1 MiB, except the header frame,
-which is at most 8 MiB. An unknown type, an oversized frame or EOF inside a
-frame is a protocol error.
+Frame encoding is `type:u8 | length:u32 | payload[length]`. All binary
+integers in TPL/1 are unsigned big-endian. Transport messages can split or
+combine any number of frame bytes. The receiver validates a frame's length
+before allocation. Maximum payload is 1 MiB except HEADER (8 MiB), RESULT
+(64 KiB) and the smaller fixed bounds below.
 
-Host to launcher (stdin):
+| Direction | Type | Name | Payload |
+| --- | --- | --- | --- |
+| Host to launcher | `0x01` | HEADER | Operation TLVs (5.3) |
+| Host to launcher | `0x02` | DATA | 1 to 1,048,576 application bytes |
+| Host to launcher | `0x03` | END | Empty |
+| Host to launcher | `0x04` | CANCEL | Empty |
+| Host to launcher | `0x05` | BIND | Binding TLVs (5.3), at most 4 KiB |
+| Host to launcher | `0x06` | RESIZE | `cols:u16 | rows:u16`, both nonzero |
+| Launcher to host | `0x10` | HELLO | `version:u16 = 1 | instance[32]` |
+| Launcher to host | `0x11` | STARTED | `pid:u32`, nonzero, of stage 1 |
+| Launcher to host | `0x12` | OUT | 1 to 1,048,576 stdout bytes (merged PTY output in connect) |
+| Launcher to host | `0x13` | ERR | 1 to 1,048,576 stderr bytes |
+| Launcher to host | `0x14` | DATA | 1 to 1,048,576 read-file bytes |
+| Launcher to host | `0x15` | CREDIT | `n:u32`, positive grant of DATA payload bytes (5.5) |
+| Launcher to host | `0x16` | READY | Empty, user verified by stage 1 |
+| Launcher to host | `0x1F` | RESULT | Strict UTF-8 JSON (5.4) |
 
-| Type | Name | Meaning |
+Only these frames go to launcher stdout. Its stderr is a bounded diagnostic
+channel for launcher failures, with no request data or credentials.
+
+### 5.3 BIND and HEADER TLVs
+
+Each payload starts with `version:u16 = 1` followed by zero or more
+`tag:u8 | length:u32 | value[length]` fields with no padding or trailer.
+Order is arbitrary except that repeated ARGV fields preserve argv order.
+Fields are singletons except ARGV and ENV. Unknown tags, duplicates of
+singletons and fields outside their allowed frame/mode are malformed.
+
+| Tag | Field | Encoding and presence |
 | --- | --- | --- |
-| `0x01` | `HEADER` | The request; the first frame, exactly once |
-| `0x02` | `DATA` | `exec` stdin bytes, or `write_file` contents |
-| `0x03` | `END` | No more `DATA` |
-| `0x04` | `CANCEL` | Abort the operation now |
+| `0x01` | MODE | BIND, required u8. `1` exec, `2` read, `3` write, `4` probe, `5` connect |
+| `0x02` | USER | BIND, optional nonempty raw account name or decimal UID. Absent means inherit (6) |
+| `0x03` | INSTANCE | BIND, required 32 bytes copied from the expected HELLO |
+| `0x04` | NO_NEW_PRIVS | BIND, required u8, `0` or `1` |
+| `0x05` | WORKDIR | HEADER, required nonempty absolute directory in every mode |
+| `0x06` | CWD | HEADER, optional nonempty directory for exec only. May be absolute |
+| `0x07` | PATH | HEADER, required nonempty file path for read/write only. May be absolute |
+| `0x08` | ARGV | HEADER, 1 to 65,536 for exec/connect; first argument nonempty (absolute in connect), subsequent arguments may be empty |
+| `0x09` | ENV | HEADER, up to 4,096 for exec/connect. Split on the first `=`, with a nonempty unique name and a possibly empty value |
+| `0x0A` | TIMEOUT_MS | HEADER, optional positive u64 for exec only, starts at validated HEADER receipt. Absence means no command deadline |
+| `0x0B` | LIMIT | HEADER, required u64 for read only. Zero permits an empty file |
+| `0x0C` | BUDGET_MS | HEADER, required positive u64 in all modes. Infrastructure or file deadline from validated HEADER receipt |
+| `0x0D` | WINSIZE | HEADER, required for connect only, same four bytes as RESIZE |
 
-The host keeps stdin open until it has received `RESULT` and never relies on
-closing it. EOF on stdin before `RESULT` means the host is gone, and the
-launcher treats it as `CANCEL`. Neither transport therefore needs a stdin
-half-close.
+Encode Python strings as filesystem bytes (UTF-8 with surrogateescape on
+the Linux driver). Byte strings cannot contain NUL. Environment names can
+contain any bytes except NUL and `=`, independent of the stricter
+configuration keys that name host credential variables. Integer values
+used as durations must fit a signed 64-bit nanosecond duration after
+conversion; read LIMIT must be at most `2^63 - 2` for the LIMIT+1 check.
+Validate the entire frame before acting. There is no shell expansion.
+Omitted user and CWD remain distinct from empty fields, which are errors.
 
-Launcher to host (stdout):
+### 5.4 RESULT
 
-| Type | Name | Meaning |
-| --- | --- | --- |
-| `0x11` | `STARTED` | `exec`: the command was executed (payload: its PID and the sandbox instance ID). Files: the file was opened |
-| `0x12` | `OUT` | Command stdout bytes |
-| `0x13` | `ERR` | Command stderr bytes |
-| `0x14` | `DATA` | `read_file` bytes |
-| `0x1F` | `RESULT` | The final frame (JSON, section 5.4); the launcher exits 0 right after it |
+RESULT is the last frame. It has exactly these keys. Receivers reject
+duplicate keys, unknown fields, bad types and inconsistent values.
 
-The launcher writes nothing else to stdout. Its own stderr carries only
-diagnostics from a launcher crash. The host logs that stderr and treats a
-session without `RESULT` as a transport failure.
+| Key | Value |
+| --- | --- |
+| `v` | JSON integer 1 |
+| `op` | `exec`, `read`, `write`, `connect`, `probe`, or null when BIND could not be parsed |
+| `status` | `ok`, `exited`, `signaled`, `timeout`, `cancelled` or `error` |
+| `exit_code` | Integer 0–255 for `exited`, otherwise null |
+| `signal` | Positive Linux signal number for `signaled`, otherwise null. Host maps it to `128 + signal` |
+| `effects` | `none` for a proven no-effect outcome, otherwise `possible`. A probe always uses `none` |
+| `error` | Null except for `error`; then exactly `kind`, `errno`, `syscall`. Kind is one of the tokens below; errno is a positive Linux errno or null; syscall is the nonempty ASCII name of the failed syscall or null |
+| `cleanup` | Null if containment was not attempted. Otherwise exactly `verified` (boolean) and `survivors` (nonnegative integer, or null when unknown). A verified result requires zero survivors. Required for `timeout` and `cancelled`, including a pre-header cancellation (verified, zero) |
+| `probe` | Null except for a successful probe. Exactly `uid`, `gid` (effective u32), `groups` (sorted unique u32 array), `no_new_privs` (boolean), `arch` (`amd64` or `arm64`) and `release` (kernel release, diagnostic only, UTF-8 with replacement) |
 
-### 5.3 Header
+Known kinds are `badheader`, `protocol`, `instance_mismatch`,
+`usernotsupported`, `cwd`, `notfound`, `noexec`, `exec`, `file`,
+`isdir`, `toolarge`, `deadline`, `launch_unknown`, `internal`.
+`ok` is for read/write/probe only. `exited` and `signaled` are for
+exec/connect only and require STARTED. Read/write `ok` also requires
+STARTED; write `ok` requires that the host sent END. `timeout` is for the exec command deadline or the
+read/write file deadline. Other operation budget overruns give
+`error/deadline` with the containment outcome. User error, instance mismatch
+and malformed BIND/HEADER are `effects=none`; after a valid complete
+HEADER, effects remain possible unless the launcher can prove otherwise.
 
-The header is `version (u16, 1)` followed by fields of the form `tag (u8) |
-length (u32) | bytes`.
+### 5.5 State machine and credit
 
-| Tag | Field | Notes |
-| --- | --- | --- |
-| `MODE` | `exec`, `read`, `write`, `probe` or `connect` | Required |
-| `USER` | A name or a decimal UID | Absent: the container's user |
-| `WORKDIR` | The sample working directory (absolute) | Required |
-| `CWD` | `exec` working directory | Relative to `WORKDIR` |
-| `PATH` | File path for `read` and `write` | Relative to `WORKDIR` |
-| `ARGV` | One argument per field, repeated | At least one for `exec` |
-| `ENV` | `NAME=VALUE`, repeated | Applied last (section 6) |
-| `TIMEOUT_MS` | Command timeout | `exec` only |
-| `LIMIT` | Read cap in bytes | `read` only |
-| `NO_NEW_PRIVS` | 0 or 1 | Section 6 |
-| `KILL_GRACE_MS` | Grace between `SIGTERM` and `SIGKILL` | Default 5000 |
-| `DRAIN_MS` | Output drain after the main process exits | Default 2000 |
+1. The launcher sends HELLO before reading BIND. The host verifies the
+   observed instance against its recorded binding (12.6) before sending
+   BIND. The launcher independently compares INSTANCE to its local value.
+   For an initial probe only, the host may use the instance just observed
+   in HELLO, do a read-only probe and complete the before/after API checks
+   in 12.6. The launcher verifies the user and `no_new_privs` in stage 1
+   before sending READY. BIND failure emits RESULT without READY.
+2. Only after READY may the host send HEADER; in particular, paths, argv,
+   environment values and application bytes stay on the host until user
+   verification. No operation can have an effect before the full valid
+   HEADER. A valid HEADER starts execution, one file operation or a
+   read-only probe. Probe allows no input frames except CANCEL and emits
+   only RESULT after READY. Other modes may emit RESULT without STARTED
+   (setup error, cancellation or a read cap exceeded by the initial stat).
+3. After STARTED, exec allows DATA/END and OUT/ERR, write allows DATA/END,
+   read emits DATA, and connect allows DATA/RESIZE and emits OUT. In
+   exec/write END occurs once and closes the child's input or completes the
+   file only after the queued DATA has been consumed. Connect has no END.
+   Terminal EOF at the host sends CANCEL; terminal control characters are
+   ordinary DATA. OUT, ERR, DATA and CREDIT frames are illegal before STARTED.
+4. CANCEL can be sent instead of the next host frame once HELLO arrives;
+   after CANCEL no further host frames are legal. EOF before RESULT at a
+   frame boundary is host loss and initiates cancellation. EOF mid-frame
+   is malformed during BIND/HEADER and a protocol fault after HEADER.
+   Wrong frame order, type, length, fields or trailing data in BIND/HEADER
+   gives a single `error/badheader` with `effects=none` if writable. Stop
+   parsing the request. Violations after the validated HEADER trigger
+   containment and `error/protocol`, with possible effects. Stop sending
+   when RESULT arrives; it is the last launcher frame. Host input already
+   in flight can be discarded during termination. Close stdout and exit launcher
+   status 0 once RESULT is flushed. The host drains transport status for at
+   most 2 s. A complete valid RESULT is definitive even if the trailing
+   transport acknowledgement is lost. Log the anomaly; contradictory
+   bytes or a nonzero launcher status are protocol/integrity failures and
+   never replayable.
 
-Validation fails the whole request with error kind `badheader`, before
-anything runs:
-- an unknown tag or version;
-- a missing required field;
-- a NUL byte in `USER`, `WORKDIR`, `CWD`, `PATH`, `ARGV` or `ENV`;
-- an env name outside `[A-Za-z_][A-Za-z0-9_]*`, or a duplicate name;
-- more than 65,536 `ARGV` fields or 4,096 `ENV` fields.
+For exec, write and connect, the launcher sends initial CREDIT of
+4,194,304 bytes immediately after STARTED. The host subtracts each DATA
+payload from its available credit before sending and never has more than
+that window outstanding. The launcher reserves a window-sized byte
+queue and accounts for accepted but unconsumed bytes, including a partial
+write. Replenish credit when bytes are consumed, or discarded if an exec
+child closes stdin. Writes that fail in file mode end with a typed error;
+never report discarded file bytes as written. The frame reader never
+blocks on child/file writes. Read and write loops are independent, and
+RESIZE is coalesced to the latest value. Bound outstanding output to two
+data frames on the launcher, prioritize control frames between complete
+frames and continuously drain output on the host. Send CREDIT before
+waiting for output space when pending consumption would exhaust host
+credit. A serialized host writer gives CANCEL priority immediately after
+any partially sent frame, including a partially sent HEADER. It discards
+queued unsent DATA. A blocked or ambiguous write aborts the session and
+triggers the decision in 7.6 rather than attempting to splice or replay a
+frame.
 
-Fields are raw bytes. The host encodes Python strings with `os.fsencode`
-(UTF-8 with `surrogateescape`), so any argv that Docker can pass, Trialpool
-passes byte for byte. Nothing is escaped, quoted or interpreted by a shell.
-Environment values, which often hold credentials, travel only inside the
-header on stdin: never in argv, the exec URL, a file or the launcher's own
-environment.
+### 5.6 Deadlines and probe
 
-### 5.4 Result
-
-`RESULT` is a JSON object of at most 64 KiB:
-
-```json
-{"v": 1, "op": "exec",
- "status": "exited | signaled | timeout | cancelled | error",
- "exit_code": 0, "signal": null,
- "error": {"kind": "notfound", "errno": 2, "syscall": "execve", "detail": "..."},
- "cleanup": {"verified": true, "survivors": 0},
- "identity": {"uid": 1000, "gid": 1000, "groups": [1000]},
- "instance": "<sandbox instance ID>"}
-```
-
-Error kinds: `badheader`, `nouser`, `usernotsupported`, `cwd`, `notfound`,
-`noexec`, `exec`, `open`, `mkdir`, `read`, `write`, `isdir`, `toolarge` and
-`internal`. Sections 7.1 and 8 give the mapping to Inspect results.
-
-`instance` is a hash of the kernel boot ID and PID 1's start time. It changes
-if the pod is replaced under the same name. The host compares it with the
-probe's value on every session and treats a mismatch as a lost sandbox
-(section 13).
-
-### 5.5 Deadlines
-
-Three deadlines stay distinct:
-- **connect:** from opening the session until the launcher's first frame
-  (`connect_timeout_s`, default 30). A failure here, before any frame, means
-  nothing ran.
-- **command:** the launcher's own `TIMEOUT_MS`, counted from `execve`. It
-  excludes header transfer and transport setup.
-- **no-response:** the host waits for `RESULT` until the command timeout
-  plus the kill grace plus 15 s. When that expires, the host aborts the
-  session, raises `SandboxTimeoutError(reason="no_response")` and marks the
-  environment unhealthy (section 7.6).
-
-### 5.6 Probe
-
-`sample_init` runs `MODE=probe` once per environment, in the actual pod.
-Results are not cached across pods, because identity and capabilities are
-per pod. The probe reports:
-- the launcher and protocol versions;
-- its effective UID, GID and groups, and whether it holds `CAP_SETUID`,
-  `CAP_SETGID` and `CAP_KILL` (from `/proc/self/status`);
-- its own working directory and, when readable, `/proc/1/cwd` (the
-  container's working directory);
-- whether `no_new_privs` can be set;
-- the instance ID and kernel identification, which the isolation suite uses
-  to confirm gVisor.
-
-With `USER` set to the environment's `default_user`, the probe also performs
-a real switch in a child. The child reports its `getresuid`, `getresgid` and
-`getgroups`, which must match the account's passwd and group entries. A
-mismatch or failure fails `sample_init`: the environment fails closed.
-
-**Working directory.** The per-sample working directory (`WORKDIR`) is the
-environment's `working_dir` setting if set. Otherwise it is the container's
-working directory: the probe's `/proc/1/cwd`, falling back to the probe's
-own cwd for pod-exec. It is checked against the template's `workingDir` when
-the template sets one. Relative `cwd` and file paths resolve against it, as
-Inspect's "per-sample filesystem context" requires, on both transports.
-sandboxd's `--root-dir` default plays no part, because the launcher changes
-directory itself.
+- Host connection/HELLO uses `connect_timeout_s`; launcher starts a 30 s
+  BIND/READY budget on startup and a fresh 30 s HEADER budget after READY.
+  The host allows at most 30 s for each corresponding protocol phase.
+  Expiry closes a partial request without starting an operation. The
+  launcher must supervise setup even if a lookup or stage-1 setup stalls.
+- The host derives BUDGET_MS from the remaining claim lifetime (for all
+  modes) and, for files, the smaller of that and `file_timeout_s` plus
+  1 s per rounded-up MiB (write contents for write, LIMIT for read). Use a
+  monotonic clock and subtract the 20 s termination reserve and outstanding
+  setup budget from the claim lifetime. Fail before HEADER if the result is
+  nonpositive. Floor that budget to integer milliseconds; round a positive
+  command timeout up to integer milliseconds. Exec's explicit command
+  deadline must fit strictly inside BUDGET_MS; reject an incompatible
+  timeout before dispatch. A silent exec
+  without a timeout may live until the hard budget. Silence by itself
+  during execution is no proof of failure.
+- For each transport fragment the host allows at most 2 s for its write
+  (including a WriteStdin RPC response). The host waits through the
+  operation deadline plus the 20 s termination reserve. On external
+  cancellation or a host deadline, reserve up to 2 s for an in-flight
+  fragment, 2 s for CANCEL, 5 s for TERM, 5 s for kill/verification and
+  2 s for final acknowledgement, with 4 s scheduling margin. A failed
+  control write goes directly to 7.6. Stage 0 enforces the launcher
+  budgets independently, including stalled read/write, and emits a typed
+  outcome when it can. If the launcher itself cannot send a final result
+  within the reserve or disappears, the host treats containment as
+  unverified.
+- `sample_init` performs a probe with the configured user and workdir.
+  Probe verifies the credentials and `no_new_privs` in the same stage-1
+  path as other modes; HEADER makes it chdir as the target and return
+  the effective identity. It never launches a task program or opens a
+  caller file. The host checks the profile requirements in section 14.
+  `connection()` uses the same proof before exporting a handle and
+  repeats the user check at the eventual CLI session.
+- Intentional Docker differences include unknown-user handling, rejection of
+  passwd-less UIDs, finite claim/request deadlines and bounded
+  containment. Trialpool uses the same typed outcomes on both transports.
 
 ## 6. Users and identity
 
-- **Resolution** happens in the launcher at call time, so accounts created
-  during the sample work.
-  - A name is looked up in `/etc/passwd`. A decimal value that matches no
-    name is looked up as a UID. A UID with no passwd entry is rejected as
-    `usernotsupported`, for now (section 19).
-  - The primary group comes from the passwd entry. Supplementary groups are
-    the `/etc/group` entries that list the user, the same as `initgroups`
-    with the `files` source. Other NSS sources (LDAP, sssd) are not
-    consulted.
-- **Switching.** A root launcher creates the stage-1 process (section 7.1)
-  with `setgroups`, `setresgid` and `setresuid`, in that order, through Go's
-  `SysProcAttr.Credential`. There is no PAM, no setuid helper and no login
-  environment.
-  - A request for the launcher's own UID needs no switch.
-  - A non-root launcher asked for a different UID returns
-    `usernotsupported` before any I/O.
-- **Verification.** Stage 1 checks `getresuid`, `getresgid` and `getgroups`
-  after the switch and before anything the caller controls. A mismatch is
-  an `internal` error and nothing runs.
-- **Environment.** Stage 1 starts from the container environment and sets
-  `HOME` from the passwd entry, as Docker does. The caller's `env` is applied
-  last and can override anything, `HOME` included. `cmd[0]` resolves through
-  the `PATH` of that final environment, or through
-  `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin` when it has
-  none.
-- **Unknown users.**
-  - `exec` returns a failed `ExecResult` (126, the code for a command that
-    cannot be invoked) whose stderr names the user, with Docker's wording.
-  - `read_file` and `write_file` raise `SandboxUserUnsupportedError`, as
-    Docker's file methods do.
-- **`default_user`** is validated in `sample_init` by the probe's real
-  switch. If it cannot be enforced, `sample_init` fails with
-  `SandboxUserUnsupportedError`. An explicit `user=` that cannot be honored
-  raises the same error per call, before any I/O.
-- **`no_new_privs`.** When the target is not root and the environment's
-  `no_new_privs` is true (the default), stage 1 sets `PR_SET_NO_NEW_PRIVS`
-  before `execve`, so setuid binaries cannot raise the agent's privileges.
-  The `setuid` profile (section 14.1) turns it off for tasks that need setuid
-  binaries.
+Resolve on every BIND, using the container's `/etc/passwd` and `/etc/group`
+files. Exact account name wins over a numeric lookup. Otherwise an ASCII
+decimal UID must map to a passwd entry. NSS-only users, unknown names,
+passwd-less UIDs and an unestablishable account group set are unsupported.
+For an explicit account use its passwd UID/GID and supplementary gids for
+that name from the group file, as a set of distinct gids. For an absent
+user preserve all inherited UID/GID triples, supplementary groups and the
+inherited environment. Driver substitutes `default_user` before BIND when
+configured. Refuse explicit user strings that cannot be represented by
+USER within the BIND bounds with the same unsupported-user exception.
+
+Stage 0 starts stage 1 with `setgroups`, `setresgid`, `setresuid` (in that
+order via Go `SysProcAttr.Credential`) when necessary and permitted. For a
+named or numeric account the shortcut requires every real/effective/saved
+UID and GID and the normalized supplementary groups to match. Reapply
+credentials where permitted even for a matching UID with different groups.
+Stage 1 checks the triples and group set before READY. Lack of authority,
+a mismatch or a failed required privilege restriction gives
+`usernotsupported`. A broken status channel or dead launcher is
+infrastructure failure. For all four public methods, unsupported explicit
+users raise `SandboxUserUnsupportedError` naming the requested user,
+before exec, file open, terminal attachment or caller application-data
+transfer. The same error fails `sample_init` for an unenforceable default.
+Actual access errors once the identity is established remain permission
+errors. Inspect's unknown-user conformance check accepts this mapping.
+
+Stage 1 locks the OS thread that performs the checks and eventual
+`execve`. When required set `PR_SET_NO_NEW_PRIVS` on that thread and verify
+with `PR_GET_NO_NEW_PRIVS` before READY. Run all caller-controlled file
+syscalls, chdir and exec on that thread under the verified credentials.
+Only a profile that permits privilege elevation can disable the flag for
+non-root callers. For an explicit account set HOME from passwd. Apply
+caller ENV last, then use its PATH for executable lookup; an absent PATH
+uses `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`.
 
 ## 7. exec
 
 ### 7.1 Launch
 
-Stage 0 is the launcher running as the container user. Stage 1 is a child
-running with the target credentials.
+Stage 0 marks itself a child subreaper before spawning stage 1. Stage 1 is
+the same static binary, started by its absolute path with a fixed internal
+subcommand. It receives the validated operation through an inherited
+private pipe after READY; caller data never goes in intermediary argv or
+env. A separate inherited close-on-exec status pipe carries length-delimited
+typed records. Stage 1 uses a new session and process group, separate from
+stage 0. Configure SIGKILL as its parent-death signal from a locked stage-0
+OS thread and check the parent fingerprint after credential changes
+(Linux can clear the signal on a credential transition). Reestablish and
+recheck where necessary. Neither parent death nor the group is the
+containment proof.
 
-1. Stage 0 validates the header and resolves the user. It marks itself a
-   child subreaper (`PR_SET_CHILD_SUBREAPER`), creates pipes for the child's
-   stdin, stdout and stderr plus a close-on-exec status pipe, and starts
-   stage 1, which is the launcher binary again, by absolute path, with:
-   - the target credentials;
-   - stage 0's process group;
-   - a parent-death signal of `SIGKILL`, set from a locked OS thread.
-2. Stage 1 verifies its identity and applies the environment. It changes to
-   `WORKDIR` and then `CWD`, as the target user, so directory search
-   permission is the user's. It resolves `cmd[0]`:
-   - a name containing `/` is used as given;
-   - otherwise each `PATH` entry is tried in order, as `execvp` does,
-     skipping `ENOENT` and `ENOTDIR` and remembering `EACCES`.
+The status pipe uses the section 5.2 frame prefix with private record types
+`1` (credentials verified, empty), `2` (file open, empty), `3` (exec
+attempt, empty), `4` (error, JSON object with the three wire error keys),
+and `5` (done, empty for file I/O and the exact RESULT probe object for a
+probe). A file success requires record 5 after EOF for read or successful
+close for write; a missing completion record never implies file success.
+Record 1 precedes READY. Stage 1 then changes to the chosen cwd as the
+target user. For a command containing `/`, use the path as given; otherwise
+try PATH entries in order, skipping ENOENT and ENOTDIR and remembering
+EACCES. Stage 1 reports the actual syscall failure before exit. Immediately
+before attempting `execve` it writes record 3; a failed final `execve`
+writes record 4. For PATH search, intermediate syscall failures are kept
+locally until resolution is exhausted and record 4 is terminal.
 
-   It sets `no_new_privs` if requested and calls `execve`. Any failure is
-   written to the status pipe as `{kind, errno, syscall}`, and stage 1 exits.
-3. EOF on the status pipe with no record means `execve` succeeded. Stage 0
-   then sends `STARTED`.
+EOF before the required readiness or launch/open record is a setup
+failure. For exec, attempt plus EOF without a terminal error permits
+STARTED and forwarding, but only establishes that the exec boundary may
+have been crossed. Stage 1 could die in the interval before the syscall.
+An ordinary exit from this state is the command's exit; stage 1 never
+exits normally in that interval without writing an error record.
+If it dies by signal without independent post-exec evidence (command
+output or a verified changed executable for that same process), report
+`launch_unknown` and run containment. Never infer a safe replay from a
+missing or even observed STARTED. File STARTED follows the typed open
+record and the probe has no STARTED.
 
 | Launcher result | Inspect result |
 | --- | --- |
-| `cwd` with `ENOENT` or `ENOTDIR` | `ExecResult(success=False, returncode=127)`, stderr `chdir to cwd ("X"): no such file or directory`. Docker returns 127 for a missing `-w` directory |
-| `cwd` with `EACCES` | `PermissionError` |
-| `notfound` | `ExecResult(success=False, returncode=127)`, stderr `exec: "X": executable file not found in $PATH` (runc's code and wording) |
-| `noexec`: `EACCES` from `execve` (not executable, a directory, a `noexec` mount) | `PermissionError`, as Inspect's Docker classifier does for runc's 126 "permission denied" |
-| `exec`: `ENOEXEC`, `E2BIG` or another errno | `ExecResult(success=False, returncode=126)` with the strerror |
-| `nouser` | `ExecResult(success=False, returncode=126)`, stderr `unable to find user X: no matching entries in passwd file` |
+| `cwd` with ENOENT or ENOTDIR | Failed `ExecResult` with 127 and a diagnostic naming the directory |
+| `cwd` with EACCES or EPERM | `PermissionError` |
+| `cwd` with another errno | Failed `ExecResult` with 126 and a diagnostic |
+| `notfound` | Failed `ExecResult` with 127 and a diagnostic naming the executable |
+| `noexec` (EACCES or EPERM from exec) | `PermissionError` |
+| `exec` (ENOEXEC, E2BIG or another errno) | Failed `ExecResult` with 126 and the errno diagnostic |
 | `usernotsupported` | `SandboxUserUnsupportedError` |
-| `badheader`, `internal`, the launcher binary missing, or no `RESULT` | `TransportError` (a `SandboxUnavailableError`) |
+| Protocol, launch infrastructure or binding failure | `TransportError` (an Inspect `SandboxUnavailableError`) |
 
 ### 7.2 Input and output
 
-- Stage 0 forwards `DATA` to the child's stdin and closes it on `END`. It
-  frames the child's stdout and stderr as `OUT` and `ERR` at the same time.
-- Backpressure works in both directions. A full child stdin pauses frame
-  reads. The host drains output while it writes, so neither side can
-  deadlock.
-- If the child closes stdin early, the remaining `DATA` is discarded.
-- 50 MiB of input streams through in 1 MiB frames. Neither the launcher nor
-  the host holds a whole payload in memory, except the host's capped output
-  buffers (section 7.7).
+Both transports use the same credit window and cancellation rules in 5.5.
+Stage 0 multiplexes pipe stdout and stderr while forwarding DATA under
+credit. Closing child stdin early discards remaining exec input. Never
+wait on a child stdin write in the frame reader. An END sent after STARTED
+with no DATA represents empty stdin.
 
 ### 7.3 Completion
 
-Trialpool matches Docker. When the main process exits, stage 0 keeps
-forwarding output until both pipes reach EOF or `DRAIN_MS` (2 s) passes, and
-then sends `RESULT`. Background processes keep running after a normal exit.
-Anything they write after the drain window is discarded.
+After an ordinary command exit, drain the output pipes until EOF or 2 s,
+then send RESULT. As with Docker, background processes can remain after a
+normal exit. The timeout/cancel containment below applies to an operation
+that is interrupted, including cancellation during this drain window.
+Scorer isolation must hold even if a previous command left a process
+running. Normal exit codes 124, 137 and 143 remain ordinary exit codes.
 
-### 7.4 Timeout
+### 7.4 Timeout and process identity
 
-When the deadline passes:
-1. Stage 0 sends `SIGTERM` to its process group, and individually to every
-   descendant that left the group.
-2. It waits up to `KILL_GRACE_MS` (5 s, as Docker's `timeout -k 5`) for them
-   to exit.
-3. It then runs a freeze-and-kill loop: `SIGSTOP` every remaining
-   descendant, rescan until the set is stable, `SIGKILL` them all, and reap.
-   It repeats until none remain or 5 s pass.
-4. It sends `RESULT` with `status=timeout`, `cleanup.verified` and the
-   survivor count.
+Stage 0 catches TERM, INT and HUP and treats them as cancellation; it
+catches SIGPIPE so a closed host reader cannot kill it before cleanup.
+Use caught dispositions (`signal.Notify` in Go), not inherited ignores;
+stage 1 restores default dispositions and the appropriate signal mask for
+the executed program. Stage 0 never targets its own group.
 
-Because stage 0 is a child subreaper, every orphaned descendant (double
-forks, `setsid`, `setpgid`) is reparented to it, so the subtree is complete.
-Descendants are found by scanning `/proc` for processes whose parent chain
-reaches stage 0.
+1. Send TERM to the stage-1 group while the unreaped group leader anchors
+   its identity. Also TERM verified escaped descendants. Allow up to 5 s
+   for exit. A process tree walk starts from stage 0 and uses PID plus
+   `/proc/<pid>/stat` start time; reread the parent chain and start time
+   after opening each pidfd, then signal with `pidfd_send_signal`. Skip
+   vanished processes only after confirming they disappeared.
+2. Stop and kill remaining descendants with repeated scans and
+   SIGSTOP/SIGKILL, including adopted children. On kernels missing pidfds,
+   signal an anchored group or a kernel-confirmed direct child only.
+   Confirm direct child identity with `waitid(P_PID, ..., WEXITED|WNOHANG|WNOWAIT)`
+   and hold its PID unreaped through the signal. For escaped descendants
+   first terminate their confirmed ancestors and let the subreaper adopt
+   them, then repeat using the same direct-child check. Never signal
+   an unverified numeric PID merely because it appeared in a scan.
+3. Kill and reap within a further 5 s. Maintain a single wait owner.
+   Verify the subreaper has no children (`waitid(P_ALL)` reports ECHILD)
+   and the final complete /proc traversal finds no live descendants.
+   An incomplete traversal, failed verification, unresolved signal error
+   or surviving process is containment unverified. Report the known
+   survivor count or null if unknown.
 
-The host then raises `SandboxTimeoutError(reason="command",
-truncated_output=...)` with the output tails. Only `RESULT` says whether the
-command timed out, so an exit of 124, 137 or 143 that the command produces
-on its own is an ordinary result. No elapsed-time heuristic is involved.
+Only a verified `timeout` from the exec command timer gives
+`SandboxTimeoutError(reason="command", truncated_output=...)`. A deadline
+or timeout with unverified cleanup is infrastructure failure.
 
 ### 7.5 Cancellation
 
-`CANCEL`, or stdin EOF before `RESULT`, runs the same kill sequence, then
-sends `RESULT` with `status=cancelled` if the host is still there. When
-Inspect cancels an exec, the host sends `CANCEL` and waits up to 10 s, in a
-shielded scope, for `RESULT` before closing the session.
-
-- **Pod-exec.** When the stream ends, the kubelet closes the launcher's
-  stdin. The launcher sees EOF and kills the subtree itself.
-- **Router.** sandboxd SIGKILLs the launcher's process group when the RPC
-  ends. Trialpool therefore sends `CANCEL` and waits for `RESULT` before it
-  ends the RPC. If the RPC is torn down first (host crash or network loss),
-  processes that left the group can outlive the launcher, and section 7.6
-  applies.
+CANCEL, pre-result stdin EOF or a caught cancellation signal runs 7.4.
+Inside a shielded host scope, request cancellation and wait for the
+terminal result within section 5.6's reserve before closing the transport.
+After verified cancelling cleanup propagate the caller's cancellation.
+On pod-exec websocket loss, stdin EOF may reach the launcher, but the host
+cannot assume it did. On router stream teardown sandboxd sends SIGKILL to
+the launcher's group, walks /proc descendants and attempts to kill the
+launcher PID (`killProcessTree`). That is best-effort even on Linux, and
+group delivery may miss grandchildren on gVisor. It supplies no verified
+cleanup acknowledgement. Trialpool does not use group-directed
+`SendSignal` as proof of cleanup.
 
 ### 7.6 Unverified containment
 
-The environment is marked unhealthy when `cleanup.verified` is false, or when
-a session ends without `RESULT` after `STARTED`. Then:
-- later calls raise `TransportError`;
-- the sample's outcome records `infra_error` with kind
-  `containment_unverified`;
-- the claim is deleted at cleanup. Sandboxes are never reused across samples
-  or attempts.
+Mark an environment unhealthy, reject further calls and close its other
+sessions if a possibly dispatched operation lacks a valid RESULT, or any
+reported cleanup is unverified. Surface and record infrastructure failure
+(`containment_unverified`), including when caller cancellation initiated the
+path. Immediately start shielded, UID-preconditioned claim retirement
+(12.5) and check that the bound Pod UID disappears. Hold the failure until
+delete is accepted or the 30 s recovery budget ends. This path runs even
+with `--no-sandbox-cleanup`. If the API is unreachable, keep the environment
+fenced, record pending retirement for GC where the API is reachable, and
+let the controller's hard lifecycle expiry bound the remaining exposure.
+A definitive no-effect response only fences the environment if it also
+reports binding, integrity or infrastructure failure.
 
 ### 7.7 Output limits and decoding
 
-- The host keeps, per stream, the last `MAX_EXEC_OUTPUT_SIZE` bytes, with the
-  limit read from Inspect at call time. This matches Docker.
-- Overflow never stops or kills the command, and raises nothing. A warning
-  and the `trialpool_exec_output_truncated_total` counter record it.
-- Control data never counts against the limit, because it travels in
-  separate frames.
-- Bytes are decoded once, at the end, as UTF-8 with replacement.
+Keep the last `MAX_EXEC_OUTPUT_SIZE` bytes per stream, reading the Inspect
+override at each call. Continue draining after overflow and count it.
+Control frames do not count toward the cap. Decode command output once
+using UTF-8 with replacement. Connect forwards PTY bytes without decoding
+or tail truncation.
 
 ### 7.8 Concurrency
 
 A per-process semaphore (`exec_concurrency`) bounds open sessions. Waiting
-for a slot does not count against a command's timeout.
+for a slot does not count against the command timeout, but the holder and
+claim lifetime must still permit dispatch.
 
 ## 8. File operations
 
-Both operations run in stage 1 with the target credentials. The kernel
-decides access, including symlink targets and every directory searched. The
-root launcher never opens a caller's path. Relative paths resolve against
-`WORKDIR`, because stage 1 changes to `WORKDIR` first, as the user.
+Stage 1 performs file operations under the verified identity. Absolute
+paths are used directly; relative paths resolve from WORKDIR. The kernel
+checks every directory and symlink target. The privileged supervisor never
+opens the caller's path.
 
-**`read_file(file, text, *, user)`**
-1. Stage 1 opens the file with `O_RDONLY|O_NONBLOCK|O_NOCTTY|O_CLOEXEC`,
-   clears `O_NONBLOCK` and calls `fstat`. `O_NONBLOCK` keeps a FIFO with no
-   writer from blocking the open.
-2. A directory is `isdir`. A regular file larger than `LIMIT` is
-   `toolarge`, reported without reading it.
-3. After `STARTED`, the bytes stream as `DATA` frames. Reading stops at
-   `LIMIT + 1` bytes, giving `toolarge`; that covers growing files and
-   special files such as `/dev/zero`.
-4. `LIMIT` is Inspect's `MAX_READ_FILE_SIZE` at call time. The host also
-   stops reading at `LIMIT + 1` bytes.
-5. `text=True` decodes strict UTF-8, so bad bytes raise
-   `UnicodeDecodeError`. There is no newline translation, so CRLF survives.
-6. A host deadline (`file_timeout_s`, default 300 s plus 1 s per MiB of
-   payload) bounds stalled special files. When it expires, the host sends
-   `CANCEL` and raises `TimeoutError`.
+- **Read.** Open with `O_RDONLY|O_NONBLOCK|O_NOCTTY|O_CLOEXEC`, clear
+  O_NONBLOCK and fstat. Classify a directory and a regular file exceeding
+  LIMIT before STARTED. Otherwise stream at most LIMIT bytes and attempt
+  one further byte. If present, discard that byte and return
+  `error/toolarge`. A read stalled on a FIFO/device is supervised by the
+  file budget in 5.6. Independently cap host buffering at LIMIT. If a peer
+  sends excess, discard it, attempt bounded cancellation, and drain
+  control through RESULT within the 20 s reserve. A valid typed toolarge
+  becomes Inspect's exact size exception; excess DATA itself is a
+  protocol violation even if followed by a toolarge result. For text,
+  decode strict UTF-8 after success without translating CRLF.
+- **Write.** Prepare missing parents one at a time as the user with
+  `mkdir(0777)` subject to umask. An existing directory is fine. Open with
+  `O_WRONLY|O_CREAT|O_TRUNC|O_NOCTTY|O_CLOEXEC|O_NONBLOCK` and mode 0666
+  subject to umask, then clear O_NONBLOCK. A FIFO with no reader returns
+  ENXIO. After STARTED, write bytes in order; on END report close errors
+  as well as write errors. The stage-1 worker can block independently
+  without blocking the frame reader. The file budget supervises opening,
+  writing, closing and stalled input. On interruption the file can be
+  absent, partially written or fully written; never automatically retry it.
 
-**`write_file(file, contents, *, user)`**
-1. Missing parent directories are created one at a time, as the user, with
-   mode 0777 minus the umask. An existing directory is fine. A non-directory
-   component gives `ENOTDIR`.
-2. Stage 1 opens the file with
-   `O_WRONLY|O_CREAT|O_TRUNC|O_NOCTTY|O_CLOEXEC|O_NONBLOCK` and mode 0666
-   minus the umask, then clears `O_NONBLOCK`.
-   - An existing directory gives `EISDIR`.
-   - A FIFO with no reader gives `ENXIO` instead of hanging.
-   - Opening comes before any byte is written, so an unwritable file is never
-     truncated.
-3. After `STARTED`, `DATA` frames are written in order. `END` closes the
-   file, and any close error (`ENOSPC`, `EDQUOT`, `EIO`) is reported.
-4. Text is encoded as UTF-8 with no newline translation. A cancelled write
-   leaves a partial file, as an interrupted shell redirection would.
-
-**Error mapping (both operations).** Exceptions are built with
-`OSError(errno, strerror, path)`, so the subclass matches Python's own
-mapping, and they carry the caller's path.
-
-| Launcher result | Exception |
+| Launcher result | Inspect exception |
 | --- | --- |
-| `ENOENT` | `FileNotFoundError` |
-| `EACCES`, `EPERM` | `PermissionError` |
-| `isdir`, `EISDIR` | `IsADirectoryError` |
-| `ENOTDIR` | `NotADirectoryError` |
+| ENOENT | `FileNotFoundError` |
+| EACCES or EPERM | `PermissionError` |
+| `isdir` or EISDIR | `IsADirectoryError` |
+| ENOTDIR | `NotADirectoryError` |
+| Other file errno (including ENXIO, ENOSPC and EROFS) | `OSError(errno, strerror, path)` |
 | `toolarge` | `OutputLimitExceededError(MAX_READ_FILE_SIZE_STR, None)` |
-| `nouser`, `usernotsupported` | `SandboxUserUnsupportedError` |
-| Any other errno (`EROFS`, `ENOSPC`, `ENXIO`, ...) | `OSError` with that errno |
-| Launcher missing or a protocol failure | `TransportError` (a `SandboxUnavailableError`) |
+| `usernotsupported` | `SandboxUserUnsupportedError` |
+| File deadline and verified cleanup | `TimeoutError` |
+| Launcher, protocol, binding, or containment failure | `TransportError` |
+
+Use `OSError(errno, strerror, path)` for errno mappings, preserving the
+original caller path and Python's resulting subclass.
 
 ## 9. Pod-exec transport
 
-- **Connection.** Trialpool opens the websocket itself with aiohttp's
-  `ws_connect(url, protocols=("v5.channel.k8s.io", "v4.channel.k8s.io"))`.
-  The selected subprotocol must be one of those two; anything else is a
-  `TransportError`. Both carry channels 0 to 3 with a `Status` on channel 3,
-  and Trialpool needs no half-close (section 5.2).
-- **Credentials and TLS.** Each upgrade takes its credentials from
-  `kubernetes_asyncio`'s configuration for the chosen context. The token
-  refresh hook, including exec credential plugins, runs before every
-  upgrade. TLS uses the kubeconfig's CA and client certificate; certificate
-  verification is skipped only if the kubeconfig says so. The kubeconfig's
-  `proxy-url` is honored.
-- **Query.** `container=<container>&stdin=true&stdout=true&stderr=true&tty=false&command=/.trialpool/launcher&command=serve`.
-- **Target binding.** `sample_init` follows the owner chain: the claim's
-  `status.sandbox.name` names the Sandbox, whose controller owner reference
-  must carry the claim's UID (section 11.2), and the pod's controller owner
-  reference must carry that Sandbox's UID. It records the pod's name and UID
-  and the probe's `instance`, and every later session checks `instance`
-  (section 5.4). Pod labels are not part of the binding check: the
-  controller copies them to the pod asynchronously.
-- **Frames.**
-  - Stdin goes on channel 0 in messages of at most 256 KiB.
-  - Channels 1 and 2 are read by a separate task, so reads and writes run
-    concurrently.
-  - Channel 3: a `Success` status means the launcher exited 0. A
-    `NonZeroExitCode` failure carries the launcher's exit code, which only a
-    launcher crash produces. Any other failure is a `TransportError` with its
-    message.
-  - The command's own exit code always comes from `RESULT`.
-- **Errors.** An HTTP error on upgrade (pod gone, forbidden) is a
-  `TransportError`. A 401 refreshes credentials and retries once, which is
-  safe because nothing ran. A stream that closes before `RESULT` is a
-  `TransportError`. Retries follow section 13.
-- No `kubectl`, no port-forward and no daemon in the image.
+Open an aiohttp websocket with
+`protocols=("v5.channel.k8s.io", "v4.channel.k8s.io")`; validate the
+selected protocol before sending anything. Refresh kubeconfig credentials
+(including exec plugin credentials) before each upgrade. Use the
+kubeconfig CA, client certificate, certificate verification and proxy-url
+settings. An HTTP 401 permits one refreshed upgrade.
+
+Send the verified container name and `stdin=true&stdout=true&stderr=true&tty=false`.
+Encode `launcher_path` and `serve` as two separate `command` query values.
+Before BIND and before HEADER apply 12.6, even on a reconnect. Write
+channel 0 in at most 256 KiB fragments and concurrently drain channels 1
+and 2. Channel 1 contains TPL/1 bytes; channel 2 is launcher diagnostics.
+Channel 3 is a Kubernetes `metav1.Status`. `status=Success` is launcher
+success. For `status=Failure`, `reason=NonZeroExitCode` and a
+`details.causes` entry with `reason=ExitCode` and a decimal `message`
+carry the launcher's nonzero exit. Treat other channel 3 failures as
+transport faults. A command exit comes from TPL/1 RESULT. Neither v4
+nor v5 needs a remote half-close. No port-forward or daemon is used.
 
 ## 10. Sandbox-router transport
 
-### 10.1 Hardened router deployment (`deploy/router/`)
+### 10.1 Deployment and sandboxd authentication
 
-- **Pod template.** Topology B for both binaries: init containers copy
-  sandboxd and the launcher, and the task container runs sandboxd as root
-  with:
-  - `--auth-token-sha256=<digest>`, so the pod spec holds only the digest
-    and the token exists only in the driver's environment;
-  - `--grpc-port=9090`. Trialpool never uses the REST API.
-- **NetworkPolicy.** Sandbox pods accept ingress only from router pods, on
-  TCP 9090.
-- **Router flags.** `--cache-enabled=true` (needed for warm-pool sandboxes)
-  and `--authz-mode=scoped-token` with v2 verification keys. A TLS listener
-  is added for Gateway mode.
+Inject both binaries following sandboxd topology B. Use
+`--grpc-port=<router.grpc_port>` and `--root-dir=/.trialpool-router`, a
+trusted existing directory provisioned by the template and independent of
+WORKDIR. `Start` sets `config.cwd` to this exact path. Validate the
+daemon flags, directory and sandbox ingress port on the template and
+live pod. The unused REST listener uses a distinct port and has no
+ingress allow rule. The renderer chooses 8080 for REST, or 8081 if
+`router.grpc_port=8080`.
+Use exactly one sandboxd task container per router Pod. Its container
+name must match the configured environment's selected container; the
+router sends TCP traffic to a Pod port and cannot select a container.
 
-### 10.2 Connection modes (`router.mode`)
+Use a stable sandboxd authentication token per Pod. The driver and a
+digest-pinned trusted init container have the same deployment seed (32
+random bytes, unpadded base64url in the driver's `sandboxd_token_env`).
+The init container alone mounts the seed Secret. Both compute the token
+as unpadded base64url of HMAC-SHA256 over
+`UTF-8("trialpool/sandboxd/v1") || 0x00 || UTF-8(Pod UID) || 0x00 ||
+UTF-8(container name)`, using the decoded seed as key. Init publishes
+only the lowercase hexadecimal SHA-256 digest of the resulting ASCII token on a read-only
+task mount. Bootstrap passes that digest in `--auth-token-sha256`.
+Use `restartPolicy: Never` and prohibit container restart overrides.
+Additionally, before starting sandboxd the bootstrap exclusively creates
+a sentinel in a dedicated Pod-lifetime `emptyDir` protected from the
+agent. Subsequent boots in the same Pod cannot start sandboxd. This
+prevents follow-up RPCs with an old PID from reaching a new daemon in
+the same Pod. On Pod replacement the old token fails on the new Pod
+even if the Sandbox UID and a process ID are reused. Rotate the
+deployment seed by starting fresh pools under a new deployment revision
+and draining old sessions before removing the old seed.
 
-| Mode | Target | Used by |
-| --- | --- | --- |
-| `tunnel` | The SDK's `SandboxdRouterTunnelConnectionConfig` (`kubectl port-forward svc/sandbox-router-svc`); Trialpool takes the connector's `grpc_channel()` | a laptop or CI outside the cluster |
-| `service` | A `grpc.aio` channel to `sandbox-router-svc.<router_namespace>.svc.<cluster_domain>:8080`, h2c, or TLS when the router's TLS listener is configured | the in-cluster benchmark driver Job |
-| `gateway` | TLS HTTP/2 to the Gateway listener, with the address taken from the Gateway's status and the server name and CA from configuration | a remote driver |
+Sandbox Pods accept ingress only from selected router Pods on the
+configured gRPC port. Hardened router pods use `--cache-enabled=true`,
+`--authz-mode=scoped-token`, a v2 verification key set and the cache
+`/readyz` gate. The driver needs API reads for verified ownership and
+never sends `x-sandbox-pod-ip` or `x-sandbox-uid`.
 
-Every RPC (`Start`, each `WriteStdin`, and `SendSignal`) carries:
-- `x-sandbox-id` (the Sandbox name), `x-sandbox-namespace` and
-  `x-sandbox-port: 9090`;
-- `authorization: Bearer <router token>`, which the router strips;
-- `x-sandboxd-token: <sandboxd token>`.
+### 10.2 Endpoints, authorization and renewal
 
-Trialpool never sends `x-sandbox-pod-ip`. A configuration that would bypass
-the router is rejected at validation.
+| Mode | Endpoint |
+| --- | --- |
+| `tunnel` | Use the SDK's `SandboxdRouterTunnelConnectionConfig` Service tunnel semantics: `kubectl --context CTX -n NS port-forward --address 127.0.0.1 svc/sandbox-router-svc :8080`. Own the process, resolved kubeconfig and chosen local port, and use a raw `grpc.aio` h2c channel to loopback. Use SDK generated stubs. Do not use its cached credential interceptor. Keep the tunnel and channel open while any operation is live. |
+| `service` | Use `sandbox-router-svc.<router_namespace>.svc.<cluster_domain>:8080` for h2c. For `tls=true`, enable `--https-bind-address=:8443` and the Service's distinct 8443 port. Use the Service DNS name for authority/SNI and certificate verification, or the configured `tls_server_name` for all three. Use the configured CA bundle or system trust. |
+| `gateway` | Use a Gateway API HTTPS listener (port `gateway_port`, default 443) with TLS termination and hostname/certificate for `tls_server_name`. Use an attached `GRPCRoute` for that hostname, with a backend ref to the router Service's port 8080 marked `appProtocol: kubernetes.io/h2c`. Deploy in the same namespace as the Service, with the listener, route and backend acceptance verified. Require a Gateway implementation that preserves HTTP/2 and gRPC trailers on the h2c hop. Dial a valid IP or hostname from the programmed Gateway status, using `tls_server_name` for authority, SNI and verification with the configured CA or system trust. Default `gateway_namespace` to `router_namespace`. |
 
-**Router credentials** (`router.auth`):
-- `scoped-token` (the hardened default): Trialpool mints a v2 scoped token
-  per Sandbox, binding its namespace and name with a short expiry, and
-  renews it before it expires. The Ed25519 signing key is read from an
-  environment variable.
-- `bearer`: a static bearer token from an environment variable, for example
-  a ServiceAccount token with `tokenreview` mode.
-- `none`: kind CI only.
+Use one raw channel per endpoint/tunnel generation, disable gRPC retries
+and configure no proxy request/stream retries, buffering, hedging or
+timeout shorter than section 10.3. Verify the effective Gateway route and
+Service listener, not just the address, before allocation. For h2c modes,
+only the trusted cluster network or kube-authenticated tunnel carries
+credentials. The transport pins a resolved kubeconfig context/cluster
+for the run.
 
-Tokens never appear in configuration, the eval log, argv or the
-`SandboxConnection` command.
+Every RPC has `x-sandbox-id`, `x-sandbox-namespace`, `x-sandbox-port`
+(from `router.grpc_port`) and its per-Pod `x-sandboxd-token`. Router
+authentication, when enabled, uses `authorization: Bearer ...`;
+the router strips it before forwarding. Sign scoped v2 tokens using
+Python's `cryptography.hazmat.primitives.asymmetric.ed25519.Ed25519PrivateKey`
+and use the pinned router `authz.MintScopedTokenV2` at
+`6e91e34a435c` as the fixture oracle, with `cryptography==51.0.1` as the
+first router compatibility fixture pin. The signer takes a 32-byte raw
+Ed25519 seed from `signing_key_env` (unpadded base64url) and a configured
+`kid`. For each RPC path mint claims `ns`, `name`, `uid` (verified
+Sandbox UID), `port`, `method="POST"`, `path` (the full
+`/process.v1.ProcessService/<RPC>` path) and `exp` (now plus 60 s, as
+integer Unix seconds). Compact UTF-8 JSON is base64url-encoded unpadded
+to `p`; sign ASCII `agent-sandbox/scoped-token/v2.<kid>.<p>` and send
+`v2.<kid>.<p>.<base64url-unpadded-signature>`. Declare the signer as a
+direct dependency and pin its tested version when adding the router
+runtime. Preflight matches the configured public key against the deployed
+verification set. The driver and router clocks must be synchronized.
 
-### 10.3 Process I/O
+Mint per call for the unary-stream Start and each unary follow-up.
+Credentials attach with initial metadata; a running Start is
+authenticated once. Crossing token expiry neither restarts that stream
+nor closes the channel; a later WriteStdin (including CANCEL) carries a
+fresh token for its own path. The same rule applies to any diagnostic
+SendSignal/ResizeTTY tests; the runtime does not use those methods for
+TPL/1. With `auth=bearer` read the configured token source at each RPC;
+use it with `tokenreview`. Missing/expired credentials on an ordinary RPC
+are terminal after any explicitly proven pre-dispatch refresh path.
+`auth=none` is permitted only with the explicit `kind-test` profile on a
+verified isolated disposable kind cluster, for tunnel or Service mode.
+Sandboxd authentication is still mandatory. Credentials never enter
+connection records, logs, URLs or launcher headers.
 
-- `Start` (non-PTY) runs `[launcher, "serve"]` with no env and no cwd. The
-  launcher changes directory itself.
-- The `init` event gives the PID. Host frames go out in sequential
-  `WriteStdin` calls of at most 1 MiB, which keeps them in order and under
-  any `--max-request-body-bytes`. Output events are read concurrently from
-  the `Start` stream.
-- After `RESULT`, the host sends `WriteStdin(eof)` and drains the stream to
-  the `exit` event.
-- **Cancellation.** The host sends `CANCEL` through `WriteStdin`, waits up to
-  10 s for `RESULT`, then cancels the `Start` RPC. sandboxd's group kill is
-  the backstop. `SendSignal(SIGTERM)` to the launcher is used only if
-  `WriteStdin` fails.
-- **Router errors:**
-  - `Unauthenticated` and `PermissionDenied` are configuration errors and are
-    not retried.
-  - `Unavailable` before any response may be retried (section 13).
-    `Unavailable` after a response is a `TransportError`.
-  - `ResourceExhausted` is a `TransportError` whose message names
-    `--max-request-body-bytes`.
+After adoption, the router's cache may lack the namespace/name-to-UID
+index. Before exposing the environment run a read-only launcher probe
+via the chosen router mode. Use exponential backoff (100 ms doubling to
+1 s) within the smaller of the remaining ready deadline and
+`connect_timeout_s`. Retry only that effects-free probe on
+`Unavailable` or `PermissionDenied` while the independent API binding and
+credential preflight are valid; the pin gives the same denial for a miss
+and an unauthorized scope. Reverify UID and pod on every poll. Treat
+`Unauthenticated`, bad keys or target replacement as terminal. On
+exhaustion report `router_readiness_denied` or `router_unavailable` as a
+bind-phase infrastructure failure, then roll back. An ordinary operation
+does not repeat this readiness exception to the authorization rule.
+
+### 10.3 Process I/O and time budget
+
+Start uses the SDK's generated `ProcessService.Start` in non-PTY mode
+with only fixed argv and the stable launch cwd. Its init event supplies
+the PID for WriteStdin. Drain stdout/stderr concurrently and translate
+only stdout to TPL/1. Write fragments sequentially with a maximum
+256 KiB of the encoded byte stream per RPC, including any TPL/1 bytes.
+Require `WriteStdinRequest.ByteSize() + 5 <= 1,048,576` (the gRPC
+envelope is 5 bytes), no compression, and deploy a router/Gateway body
+limit of at least 1 MiB, gRPC send/receive message limits of at least
+1 MiB, and no whole-stream response size cap. Verify serialized Start
+and unary requests against this same request bound. Backpressure keeps
+application DATA off the sandboxd pipe until the CREDIT window permits
+it. sandboxd writes synchronously without honoring the unary RPC's
+context. An ambiguous or blocked WriteStdin fails closed under 7.6;
+cancelling its client future does not assert whether it wrote.
+
+Start's gRPC deadline covers connection, both protocol setup budgets,
+the operation budget and the full section 5.6 termination reserve.
+If using a pre-HEADER deadline, derive the upper bound from claim
+lifetime and the known operation. The router's
+`--grpc-proxy-timeout=0s` adds no total cap. Disable Gateway total,
+per-try and idle deadlines for this route, or configure each above the
+largest supported Start deadline, including silent, timeout-free calls.
+Unary deadlines use 5.6's fragment budget. Client retries and proxy
+retry policies are disabled for effects-bearing RPCs (section 13).
+
+CANCEL is a normal WriteStdin frame under the same fresh authentication.
+There is no final `WriteStdin(eof)`: drain Start to its exit event within
+the terminal drain budget. A late in-flight unary `NotFound` after a
+valid RESULT is benign because sandboxd unregisters the finished
+process. Without valid RESULT it is ambiguous. ResourceExhausted is a
+transport error and reports which configured size limit is implicated,
+when known. Stream loss uses 7.5–7.6.
 
 ## 11. Warm-pool integrity
 
-### 11.1 Claims carry no per-sample data
+### 11.1 Sample configuration and files
 
-Generated claims never set `env` or `volumeClaimTemplates`. Unit tests assert
-this on the generated objects, and the controller therefore never forces a
-cold start. Per-sample data goes in after adoption: `Sample.files` and setup
-arrive through `write_file` and `exec` (section 2.1). Any future per-sample
-provider configuration is written as a file after adoption, never through the
-claim.
+Generated claims omit both `env` and `volumeClaimTemplates` entirely.
+Before any claim, validate the reserved sample metadata key `trialpool`,
+if present, as a mapping of configured environment names to JSON values
+(no non-string object keys or non-finite numbers). Encode each value as
+UTF-8 JSON, up to 1 MiB per environment. After verifying adoption and
+probing the target, `sample_init` writes those bytes as the default user
+to `<WORKDIR>/.trialpool/sample.json` in that environment, before returning.
+This path is reserved when provider config is present. The driver rejects
+any Inspect file/setup destination that resolves lexically to this path or
+its ancestor; trusted task files must also avoid aliases to the reserved
+location. No metadata can change credentials, launcher wiring or claim
+fields. Inspect then injects `Sample.files` and executes setup normally
+(section 2.1). Report provider injection and failures as initialization.
 
-### 11.2 Evidence
+### 11.2 Evidence and classification
 
-Trialpool collects the evidence from the API server once the claim is Ready:
-- **Claim C:** UID and `creationTimestamp`.
-- **Sandbox S:** `status.sandbox.name` of C. S's controller owner reference
-  must have C's UID, and its `agents.x-k8s.io/claim-uid` label must equal
-  C's UID. Otherwise the binding is not Trialpool's, and `sample_init` fails
-  with a bind error.
-- **Provenance:** S's `agents.x-k8s.io/launch-type` (`warm` or `cold`).
-- **Pod P** (S's pod): its controller owner reference must carry S's UID.
-  Trialpool reads its UID, `creationTimestamp` and Ready condition.
+Before the **first** POST for each claim slot/attempt, directly list
+the exact WarmPool UID's controller-owned Sandbox members and their
+controller-owned Pods. Record the observed Sandbox UID/Pod UID pairs
+with `Ready=True`, a running configured container and no deletion
+timestamp. Finish that API observation before submitting the claim.
+Ambiguous POST reconciliation for that slot reuses this snapshot, never
+refreshes it after submission. No comparison of node and API clocks is
+used. A failed or missing observation is missing evidence.
 
-### 11.3 Definition
+After bind, follow the claim status to its Sandbox. Require exact
+controller owner Claim UID and matching `agents.x-k8s.io/claim-uid`.
+Read `agents.x-k8s.io/launch-type` for provenance (`warm`, `cold` or
+`unknown`). Require that the actual non-deleting Ready Pod's controller
+owner is that Sandbox UID. Audit both observations and the UID pair.
+An owner mismatch is a bind failure. `ready_before_claim` is true only
+when this exact pair was observed eligible and Ready before submission.
+Use false for a complete observation without the pair, and unknown for
+missing observation. This proves observed pre-submission readiness;
+the controller can still select an unready candidate and adopt it.
 
-`warm_hit` is true when all three hold:
-- provenance is `warm`;
-- P's `creationTimestamp` is before C's `creationTimestamp`;
-- P was Ready, with its Ready condition's `lastTransitionTime` before C's
-  `creationTimestamp`.
+### 11.3 Definition and reason
 
-In words: the claim adopted a pod that was already Ready before the claim
-was submitted. The comparisons are strict, and the timestamps have
-one-second resolution, so a tie counts as not warm.
-
-Trialpool records `provenance`, `ready_before_claim` and, when `warm_hit` is
-false, a `reason`: `cold_created`, `adopted_unready`, `same_second`,
-`evidence_missing` or `owner_mismatch`. Missing or stale evidence is never a
-hit.
+`warm_hit = (provenance == "warm" and ready_before_claim == true)` for a
+verified binding. Use primary reasons in this order:
+`owner_mismatch`, `cold_created`, `provenance_unknown`,
+`readiness_evidence_missing`, `not_observed_ready_before_submit`.
+Keep the raw evidence and final disposition as separate fields.
 
 ### 11.4 Attempts and samples
 
-Every allocation attempt records an outcome for each environment. A sample's
-`warm_hit` is true only if every environment of the attempt that ran the
-sample was a hit. Failed and cancelled attempts are recorded with their
-outcome and are not merged into the sample's flag.
+Record every attempt, including failed, cancelled and rolled-back
+attempts, with one entry per configured environment (including
+`not_allocated` as needed). A sample that never reaches runnable status
+has `warm_hit=false`. For a sample that runs, the flag is true only if
+all its environments in the attempt that ran were hits.
 
 ### 11.5 `pool_miss`
 
-- `error` (the default): a cold provenance, or `ready_before_claim=false`,
-  fails `sample_init` with `PoolMissError`, after Trialpool deletes the claim
-  with a UID precondition. The outcome records `cold_created_and_rejected`.
-  The controller creates the cold sandbox before Trialpool can reject it, and
-  no claim field forbids cold creation, so a rejected cold start still costs
-  a pod. The benchmark's time and cost figures include it.
-- `record`: keeps the sandbox and records `warm_hit=false` with the reason.
+- `error` (default) rejects every environment for which `warm_hit != true`
+  and rolls back the sample with `PoolMissError`. Use disposition
+  `rejected` and retain provenance and reason separately. A controller
+  cold creation is charged in time and cost even if rejected. The pinned
+  claim API provides no field to prevent cold creation.
+- `record` keeps a valid binding and records `warm_hit=false` and
+  its reason. An invalid owner chain always fails.
 
 ### 11.6 Benchmark readiness
 
-Warm arms wait for a readiness barrier before a measured run: the pool's
-Ready replicas must equal its target size.
+Before measurement, verify controller readiness and active tuning flags,
+then wait for each warm pool's Ready replicas to equal its target. Validate
+a live adoption from that pool with the exact owner/Pod UID evidence,
+and wait for asynchronous label propagation. For the separate empty-pool
+fixture verify cold creation and labels with `pool_miss=record`. Inspect the
+actual submitted claim to prove both data fields are absent on both paths.
 
 ### 11.7 Controller tuning (`deploy/controller/`)
 
@@ -843,84 +998,162 @@ contain all of them.
 
 ### 12.1 Identity
 
-A sample's identity is `run_id`, `eval_id`, the typed sample ID (int or
-str), the epoch and the environment name, all from `sample_active()`. It is
-canonically encoded as the compact UTF-8 JSON array
-`[run_id, eval_id, [type, id], epoch, environment]`.
-
-Direct calls with no active sample (Inspect's direct runner, test fixtures)
-take the run ID from `TRIALPOOL_RUN_ID` or a random per-process value, and a
-random sample ID per call.
+Canonical identity is the compact UTF-8 JSON array
+`[run_id, eval_id, [type, id], epoch, environment]`, with the typed sample
+ID (`int` or `str`) from Inspect's active sample. Use the active run ID when
+present. If an active sample lacks one, use `TRIALPOOL_RUN_ID`, otherwise a
+stable random process run ID and the active eval ID. Log the generated
+ID and GC scope before allocation. With no active sample, use that same
+run ID selection, a process-scoped eval ID, a fresh per-call sample ID
+(shared by its environments), and epoch 1.
 
 ### 12.2 Names
 
-A claim is named `tp-<16 lowercase base32 characters of sha256(identity)>-<k>`, where
-`k` is an attempt slot from 0 to 7. The name is deterministic for a given
-sample identity and slot.
+Name a claim `tp-<16 lowercase base32 characters of sha256(identity)>-<k>`,
+where `k` is an attempt slot from 0 to 7. Slots are deterministic; distinct
+attempts never share ownership even if they start for the same identity.
 
 ### 12.3 Ownership and creation
 
-Each allocation attempt gets a random attempt token, stored in the claim
-annotation `trialpool.sandbox.users.io/attempt`. Creation runs as follows:
-1. POST the claim for slot `k` with token `T`.
-2. On 201, the claim is Trialpool's.
-3. On 409, or an ambiguous result (timeout, reset), GET the claim by name:
-   - token `T`: an earlier POST succeeded, so the claim is Trialpool's;
-   - another token: the slot belongs to another attempt, possibly a live
-     duplicate. Trialpool never deletes it here and tries slot `k + 1`.
-4. A 404 from that GET re-POSTs the same slot and token.
-5. When all 8 slots are taken: `InfraError` with phase `claim` and kind
-   `slots_exhausted`, not retryable.
+One unique holder Lease per environment allocation attempt (12.5) is
+required before any observations or claim POST. Choose an attempt token
+from 128 random bits and store it on the Lease and Claim as
+`trialpool.sandbox.users.io/attempt`. Record the Lease name/UID, exact run,
+eval and environment identities, and canonical resolved cluster/namespace.
+The Claim has a single, non-controller owner reference to this Lease,
+with `blockOwnerDeletion=false`. Deployment requires Kubernetes garbage
+collection of namespaced dependents, including dependents created after
+their owner is gone.
+
+1. Record the intended slot in the Lease with a resourceVersion
+   compare-and-swap, then take the pre-POST observation (11.2). Check the
+   holder fence again before dispatch.
+2. On 201 or ambiguous POST, reconcile the object with exact token,
+   identity and Lease UID. GET by name. The expected token plus owner
+   proves it is ours. With a different token, leave it alone and try the
+   next slot while live. On 404 with a live holder, retry the same name,
+   Lease UID, token and snapshot with bounded backoff. Never advance the
+   slot on an unresolved POST.
+3. After a successful POST/reconcile, confirm the holder is still live
+   before binding or exposing the claim. If it was fenced, delete the
+   exact owned UID and fail. On exhaustion of the eight slots, fail
+   with `InfraError(claim, slots_exhausted)`.
 
 ### 12.4 Rollback
 
-If `sample_init` fails or is cancelled after creating some claims, Trialpool
-deletes them with UID preconditions, in a shielded scope bounded to 30 s.
-Anything left is found by GC through the run lease (section 12.6).
+On failed or cancelled sample initialization, stop sending new POSTs.
+In a shielded 30 s scope, reconcile every recorded intended name, even
+if its POST reply was lost. Delete only exact owned Claim UIDs. If a GET
+still gives 404 for an ambiguous POST, fence and delete that attempt's
+Lease to allow Kubernetes GC to collect a late ownerless dependent.
+Track remaining failures via the Lease/claim annotations, explicit GC
+and hard expiry. Never delete another allocation's slot.
 
-### 12.5 Deletion
+### 12.5 Lifetime and holder fencing
 
-- Always `DELETE` with `preconditions.uid` set to the UID that Trialpool
-  created or verified, and `propagationPolicy: Background`; never by name
-  alone.
-- `sample_cleanup` deletes the sample's claims even when interrupted,
-  shielded and bounded.
-- `task_cleanup` deletes only claims this process created and has not yet
-  deleted (tracked by UID). It never deletes by a run-wide selector.
+Set `shutdownTime` to the driver's UTC time at first POST preparation
+plus `sandbox_lifetime_s` (default 4 h), and set
+`shutdownPolicy: Delete`. Reuse the same deadline on retries. It must
+exceed the longest sample and its cleanup reserve. The driver fences a
+sample approaching expiry, and the controller deletes it without the
+driver.
 
-### 12.6 Lifetime and the run lease
+Use a new `coordination.k8s.io/v1` Lease named `tp-holder-<attempt-token>`
+for each allocation, with exact identity annotations and a fresh
+`holderIdentity` including a process UUID. Its state starts as `live`,
+`leaseDurationSeconds=40`, with UTC `renewTime`. Create it successfully
+and verify its UID before permitting claim POST. Renew every 10 s by
+resourceVersion compare-and-swap on the same UID, holder and live state.
+A successful acknowledgement gives a local monotonic dispatch deadline
+30 seconds after the renewal request was sent. Suspend dispatch when
+that deadline passes, a renewal CAS loses to a new holder/state or
+a Lease cannot be verified. A response that arrives after loss of
+authority never reactivates a holder. On loss, fence locally, cancel
+active sessions and retire or roll back known owned claims. GC uses
+`renewTime + 45s` as its UTC cutoff; venue preflight requires driver
+and cleanup clocks within two seconds of UTC and excludes a venue that
+cannot bound clock uncertainty. If liveness cannot be established,
+ordinary GC refuses rather than guessing.
 
-- Claims set `spec.lifecycle.shutdownTime` to creation time plus
-  `sandbox_lifetime_s` (default 4 h) and `shutdownPolicy: Delete`, so the
-  controller deletes the claim and its Sandbox even if the driver dies.
-  - `sandbox_lifetime_s` must exceed the longest sample. When the task sets a
-    time limit, configuration validation checks it.
-  - A sample that outlives it fails with `InfraError`, kind
-    `lifetime_expired`.
-- A `coordination.k8s.io/v1` Lease named `tp-run-<hash(run_id)>` marks the
-  run as live. It is created with the run's first claim, renewed every 10 s
-  (duration 40 s) while the run has live claims, and deleted after the last
-  cleanup. Claims name it in the annotation `trialpool.sandbox.users.io/lease`.
+All Claim deletes use their recorded/verified `preconditions.uid` and
+`propagationPolicy: Background`. Wait for the bound Pod UID to disappear
+when retiring an unverified sandbox. During normal cleanup a holder
+stops new work and drains its sessions before deleting claims and its
+own Lease or transitioning by CAS to `released` for pending cleanup.
+Never release a different worker's Lease, including when tasks share
+a run ID. With ordinary cleanup disabled, drain sessions and use
+`retained`, not `released`; leave the claim until its shutdownTime
+unless a user invokes cleanup. This retention never supersedes emergency
+retirement. A disconnected or crashed holder becomes eligible after
+expiry. A driver cannot renew a fenced Lease or reuse its UID or token.
+
+### 12.6 Pre-I/O target binding
+
+The binding record contains the trusted deployment revision, cluster and
+namespace, exact claim name/UID and attempt/Lease UID, Sandbox name/UID,
+Pod name/UID, container name, kubelet containerID and restart count,
+plus TPL/1 instance. For the first probe, GET this chain before opening
+the session and after the probe. Require equal identities, current
+owner links, no deletion timestamp, an active holder and a running
+container. Verify Pod UID on the preresolved token path (router) and
+in the instance construction (4). Save the probe instance only after
+the second GET. An initial stale container status may prevent a good
+binding; it must not authorize a replacement. For pod-exec, verify the
+initial status belongs to the same incarnation using the trusted boot
+record and a Pod status barrier: allow first allocation only after an
+observed running container, and reject any recorded restart count
+other than zero or containerID change since the eligible observation
+used for the first probe. For cold allocations or missing warm
+evidence, use the first observed running container after bind.
+A successful first probe pins the actual, read-only bootstrap identity
+even if a Pod status update is in flight; subsequent operations still
+require the same containerID, restart count and HELLO.
+
+Every operation, including a reconnect, verifies the stored owner chain
+and lease against the API immediately before opening the transport,
+confirms HELLO before BIND, then revalidates the API binding and holder
+after READY before sending HEADER. These checks use current objects, no
+cached name lookup. The open pod-exec session keeps its container
+endpoint. Router follow-ups are protected against different Pod UIDs
+and daemon restarts by 10.1. Rebinding to a new instance is forbidden
+for an existing claim environment. A successful bootstrap nonce change
+detects a same-Pod restart even if the status cache is behind.
+A mismatch fences the environment before effects and initiates
+retirement under 7.6. Never resend HEADER to a replacement identified
+by names alone.
 
 ### 12.7 GC and CLI cleanup
 
-`trialpool gc --run-id RUN [--namespace NS] [--context CTX] [--force] [--dry-run]`:
-- selects claims by the label `trialpool.sandbox.users.io/run-id` (a hash),
-  then keeps only those whose `trialpool.sandbox.users.io/run-id` annotation
-  equals `RUN` exactly;
-- refuses, with exit code 2, while the run's Lease is live (`renewTime` plus
-  its duration is in the future), unless `--force`;
-- prints the cluster's server URL, the context, the namespace and the
-  selected claims before deleting;
-- deletes each claim with its UID precondition. `--dry-run` only lists them.
+`trialpool gc --run-id RUN [--namespace NS] [--context CTX] [--force] [--dry-run]`
+resolves the cluster/context, prints the server, namespace and selected
+objects, and uses the hashed run label as a prefilter. Require the exact
+run annotation and a coherent Trialpool identity (deterministic name,
+attempt token, Lease owner kind/name/UID, matching identity annotations
+on both objects while the Lease exists). Verify the resolved cluster
+and namespace against the recorded scope. For an absent Lease, accept
+only the immutable owner UID and coherent managed Claim metadata from
+the same scope; no worker can recreate that UID. Claim writes to these
+managed objects are restricted to the trusted controller and driver
+identities by deployment RBAC.
 
-`inspect sandbox cleanup trialpool [ID]` (`cli_cleanup`):
-- with an ID (a claim name), deletes that claim;
-- without one, deletes the claims of runs whose Lease is absent or expired,
-  and lists the live runs it skipped.
+For a live or debug-live Lease with no force, skip unless
+`renewTime + 45s` is past. A retained or released Lease can be selected
+for manual cleanup. Before deleting, acquire a permanent `fenced` state
+by compare-and-swap on the Lease's resourceVersion and UID. Recheck
+liveness on conflict, then re-GET the Claim and check UID/ownership
+before deleting. A renewing or reconnecting holder that wins first
+prevents ordinary GC. A worker cannot reenter a fenced generation.
+Delete the verified fenced Lease after its Claim sweep so a delayed
+POST still names a missing owner. `--force` permits fencing a live
+holder, with the same identity, CAS and UID checks. `--dry-run` does
+no writes. Exit code 2 reports selected active/unknown holders that
+prevent full cleanup. List live skips explicitly.
 
-With `--no-sandbox-cleanup`, claims stay until their `shutdownTime`, and the
-log shows each claim's name and its `trialpool connect` command.
+`inspect sandbox cleanup trialpool [ID]` runs the same ownership,
+liveness and fencing checks. ID limits it to one verified claim name.
+Without ID, scan only managed claims in the selected context/namespace.
+Neither form overrides a live holder; the operator can use explicit
+`trialpool gc --run-id ... --force` for that.
 
 ### 12.8 Labels and annotations
 
@@ -937,8 +1170,8 @@ pods:
 
 - Pod label keys use a subdomain of `sandbox.users.io`, which the
   controller's default allowlist accepts.
-- If an operator replaced the allowlist without `sandbox.users.io`, the first
-  claim fails with `InvalidMetadata`. Trialpool reports that as a
+- If the effective allowlist accepts neither the exact reserved domain nor
+  a parent of it, the first claim fails with `InvalidMetadata`. Trialpool reports that as a
   `ConfigurationError` naming the `allowed-label-domains` key, deletes the
   claim and does not retry. When RBAC allows, `task_init` reads
   `agent-sandbox-config` and checks the allowlist before any claim exists.
@@ -952,158 +1185,244 @@ pods:
   the pod yet. The warm-pool gate verifies that they arrive on live pods,
   within a bounded wait, after both adoption and cold creation.
 
-### 12.9 Inspect lifecycle
+### 12.9 Inspect lifecycle and connection
 
-- **`task_init(task_name, config)`** validates only and writes nothing to the
-  cluster, so it is safe for Inspect to call again after a failure. It
-  checks:
-  - the configuration parses;
-  - the kube context is reachable and the namespace exists;
-  - each pool exists, and its template has the launcher wiring (and the
-    sandboxd wiring, for the router transport);
-  - for the router, `sandbox-router-svc` exists and the credential
-    environment variables are set.
-- **`sample_init`** allocates all environments concurrently, waits for Ready,
-  collects warm evidence and probes each pod. It returns a dict with
-  `default` first, then the others in configuration order. Any failure rolls
-  back (section 12.4).
-- **`sample_cleanup(..., interrupted)`** deletes the claims (section 12.5),
-  interrupted or not.
-- **`task_cleanup(..., cleanup)`**: if `cleanup` is true, it deletes leftover
-  owned claims. It always releases the run lease.
-- **`connection(*, user)`** returns `SandboxConnection(type="trialpool",
-  command=..., container=<pod name>)`. The command is the shell-quoted
-  `trialpool connect --context C --namespace N --claim NAME --environment E
-  --user U`. It holds no credentials; the command reads them from the same
-  environment variables. `trialpool connect` opens an interactive shell
-  through the configured transport, using launcher `MODE=connect` with a
-  TTY (pod-exec `tty=true`; router `Start` with a PTY and `ResizeTTY`), as
-  the same effective user. It needs a shell in the image and says so
-  otherwise.
+- **`task_init(task_name, config)`** is re-entrant and read-only. Check
+  kubeconfig/namespace, requested pool and immutable template revision,
+  the launcher and startup wiring, and the isolation profile (14).
+  Validate router endpoints, flags and credentials when selected. Verify
+  the effective label allowlist when readable.
+- **`sample_init`** validates metadata, allocates concurrently with
+  separate holders, records warm evidence, verifies the binding and
+  actual Pod settings, probes credentials/cwd and writes provider
+  configuration and any trusted scorer fixtures. Return `default` first,
+  then other environments in configuration order. Roll back the entire
+  sample if any step fails.
+- **`sample_cleanup(..., interrupted)`** drains session tasks and retires
+  its owned claims within a shielded 30 s cleanup budget, also when
+  interrupted. **`task_cleanup(..., cleanup)`** handles only this
+  process's leftover allocations with known matching task/config
+  ownership and no active sample or session. Track local ownership by
+  process, run, eval and sample lifetime. The callback lacks an eval ID;
+  when task/config match multiple active invocations, leave ambiguous
+  holders alone for their sample cleanup/expiry. With cleanup disabled,
+  transition idle, unambiguously owned leases to retained, and log
+  connection handles for still-valid bindings.
+- **`connection(*, user)`** runs the pre-I/O checks and a read-only identity
+  probe for the selected user. The returned
+  `SandboxConnection(type="trialpool", command=..., container=<pod name>)`
+  contains a shell-quoted `trialpool connect --handle <opaque-id>` command.
+  No tokens, keys or caller data appear in the command. The driver
+  generates the handle (128 random bits as exactly 32 lowercase hex
+  characters, also used as the record filename) and writes an atomic 0600
+  record beneath a driver-owned 0700 state directory
+  (`$XDG_STATE_HOME/trialpool/connections`, default
+  `~/.local/state/trialpool/connections`). Store the binding record,
+  validated config, effective requested user, allowed connect argv and
+  an expiry at most the claim shutdownTime. Owner/mode and no-symlink
+  checks apply to the directory and opened file; refuse a missing,
+  expired or mismatched record. Store only credential source names and
+  the pinned kubeconfig context, server and CA identity. Load credentials
+  afresh from those trusted sources. Never reconstruct the target from
+  a claim name or accept CLI overrides to the binding or requested user.
+- **Connect lifetime.** Under the live driver, register the CLI session
+  with the holder via a same-user local control socket in that directory;
+  obtain a session grant before opening the transport. The holder drains
+  active grants on cleanup, and loss of the holder cancels the session.
+  To connect to a retained claim without the driver, use Lease CAS
+  `retained -> debug-live` with a fresh debug holder ID and renew with
+  12.5's deadlines. Recheck record and API identity, repeat BIND/READY
+  before sending HEADER, and CAS back to retained on disconnect only if
+  still holder. No connect to a released, expired, missing or fenced
+  lease. A held debug session counts as live for GC.
+- **Terminal.** Require a local terminal. Put it in raw mode only after
+  READY and STARTED; restore it in a finally path. Both transports are
+  pipes throughout. The launcher allocates a PTY internally for connect;
+  after credential verification stage 1 makes the slave its controlling
+  terminal and connects its stdin/stdout/stderr, and stage 0 frames
+  master output as OUT and forwards input DATA as bytes. WINSIZE sets
+  the initial window before program launch; the CLI sends RESIZE on
+  SIGWINCH and stage 0 applies `TIOCSWINSZ` to the PTY. Local EOF/disconnect
+  initiates CANCEL. After a start error the CLI presents the typed
+  result and leaves the terminal intact. Default `connect_argv` is
+  `["/bin/sh", "-i"]`; a shell-less image supplies an absolute runnable
+  interactive program from the image. A missing program is a normal
+  127 diagnostic, with guidance to set `connect_argv`.
 
 ## 13. Failures, retries and classification
 
-Every operation ends as one of:
-- `ok`;
-- `model`: the command's own outcome, including nonzero exits and command
-  timeouts;
-- `infra`, with a phase and a kind;
-- `config`: not retryable.
+Distinguish ordinary operation outcomes (including verified command
+timeouts and caller permission failures), infrastructure failures and
+terminal configuration errors. An Inspect sample retry creates a new
+attempt/claims; it never resumes the old command. Respect
+`timeout_retry` only for the proven safe operation retries below.
 
-| Condition | Phase | Trialpool action | Surfaced as |
-| --- | --- | --- | --- |
-| API 429, 5xx or connection error on claim POST | claim | Retry with backoff, up to 5 times. Safe, because of the name and token (12.3) | `InfraError(claim, throttled \| api_unavailable)` when exhausted |
-| 400, 403 or 422 on claim POST; `InvalidMetadata`; template missing | claim, bind | None | `ConfigurationError` |
-| Claim not Ready within `ready_timeout_s` | bind | Roll back | `InfraError(bind, ready_timeout)` |
-| Pool miss in strict mode | bind | Delete the claim | `PoolMissError` |
-| Probe fails: launcher missing, or `default_user` cannot be enforced | probe | Roll back | `ConfigurationError` or `SandboxUserUnsupportedError` |
-| Exec cannot connect before any launcher frame: upgrade refused, 401 after one refresh, `Unavailable` before a response | exec | Retry up to 2 times with backoff, because nothing ran | `TransportError` when exhausted |
-| Exec session lost after `STARTED`, or no `RESULT` | exec | No replay, because the outcome is unknown; the environment becomes unhealthy | `TransportError` (not retryable) |
-| No `RESULT` by the no-response deadline | exec | Abort; the environment becomes unhealthy | `SandboxTimeoutError(reason="no_response")` |
-| Command timeout | exec | None (a model outcome) | `SandboxTimeoutError(reason="command")` |
-| File session lost | file | Retry once on a new session; reads are pure and writes truncate and rewrite | `TransportError` when exhausted |
-| Pod deleted, Spot preemption (the pod's `DisruptionTarget` condition or a node loss), or `instance` mismatch | any | The environment becomes unhealthy | `TransportError` (kind `pod_lost` or `spot_preempted`) |
-| Claim expired (`shutdownTime`) | any | None | `InfraError(kind=lifetime_expired)` |
-| Cleanup delete fails | cleanup | Retry with backoff for 30 s, then leave it for GC | Logged and counted; never raised over the sample's result |
+| Condition | Trialpool action and public outcome |
+| --- | --- |
+| Claim POST 429, ambiguous 5xx/reset | Reconcile and retry as in 12.3 with up to five backoff attempts under the holder deadline. Exhaustion is claim-phase `InfraError` |
+| Claim POST definite 400, 403 or 422; missing template; InvalidMetadata | `ConfigurationError`, roll back owned claims |
+| Bind timeout, router readiness failure, strict pool miss | Bind-phase `InfraError` or `PoolMissError`, roll back |
+| Invalid configured user or launcher setup | `SandboxUserUnsupportedError` or probe-phase infrastructure/configuration error as appropriate, roll back |
+| Definite pre-dispatch transient failure, or proof that no full valid HEADER could reach the launcher | Retry up to twice with backoff using a fresh, verified session within the original deadline. Applies to all modes |
+| Valid RESULT proving no effects | Follow its typed outcome. Retry a transient infrastructure error only if the binding remains valid and containment is verified where applicable |
+| Ordinary authorization denial | Terminal after the one pre-dispatch credential refresh where defined. No auth replay after possible effects |
+| Possibly dispatched request without definitive RESULT, including Unavailable, broken header acknowledgement or session loss | No replay or truncation rewrite. Retire under 7.6 and raise `TransportError` |
+| Valid exec timeout with verified cleanup | `SandboxTimeoutError(reason="command")` |
+| No response, transport deadline, budget exhaustion or unverified cleanup | Infrastructure `TransportError`; missing response does not represent a command timeout |
+| Replacement, Spot preemption, lifetime expiry or fencing | Mark unhealthy, record the specific infra kind, cancel safely and retire when appropriate |
+| Cleanup failure | Retry shielded for 30 s, record it and leave bounded controller expiry and GC available |
 
-- Inspect's own `retry_on_error` re-runs a failed sample from `sample_init`.
-  Trialpool gives that attempt a new token and a fresh claim (12.3), so a
-  sample never reuses a sandbox.
-- Trialpool never re-runs a command whose outcome is unknown, whatever
-  `timeout_retry` says. Its only host-side exec retries are the "nothing ran"
-  cases above.
-- Error classes (`trialpool/errors.py`):
-  - `TrialpoolError` is the base;
-  - `ConfigurationError` subclasses it;
-  - `InfraError(phase, kind, retryable)` subclasses it;
-  - `PoolMissError` subclasses `InfraError`;
-  - `TransportError` subclasses `InfraError` and Inspect's
-    `SandboxUnavailableError`.
+Possible effects begin when the final bytes of a validated HEADER may
+have been delivered. An unattempted final fragment, or definite
+pre-dispatch rejection, can prove no effects. A write error on that
+fragment, absence of STARTED, early response loss and a generic gRPC
+Unavailable cannot prove it. File reads can affect FIFOs/devices and
+writes can have partial effects, so the same rule applies to both.
+Disable transport-level replays. Use `TransportError` (also Inspect's
+`SandboxUnavailableError`) for unavailable machinery, with
+`retryable=false` unless explicit no-effect evidence applies.
 
 ## 14. Isolation
 
-### 14.1 Profiles
+### 14.1 Profiles and validation
 
-**`hardened`** (the default for untrusted agents, shipped in `deploy/`):
-- **Pod:**
-  - `runtimeClassName: gvisor`;
-  - `automountServiceAccountToken: false`;
-  - no host network, PID or IPC namespace, and no `hostPath` volumes;
-  - `seccompProfile: RuntimeDefault`.
-- **Task container:**
-  - runs as root, which user switching needs. That puts the pod at Pod
-    Security `baseline`, not `restricted`; this tradeoff is documented in
-    `deploy/`;
-  - `allowPrivilegeEscalation: false`, so every process in the container has
-    `no_new_privs`. Root can still lower its own UID, so switching works;
-  - capabilities: drop `ALL`, then add `CHOWN`, `DAC_OVERRIDE`, `FOWNER`,
-    `SETUID`, `SETGID` and `KILL`.
-- **Agent calls** run as `default_user` (not root) with `no_new_privs`.
-- **Resources:** CPU and memory requests and limits are required (the
-  template check fails without them), plus an ephemeral-storage limit.
-- **PID limit:** the kubelet's `podPidsLimit`, default 1024 (on kind, through
-  a `KubeletConfiguration` patch; on GKE, through the node system
-  configuration). The suite verifies it.
-- **Kueue:** the `kueue.x-k8s.io/queue-name` label goes on the
-  SandboxTemplate's pod template, because Kueue admits pool pods when they
-  are created. A label on the claim would come too late; Trialpool's
-  `claim_labels` only label the claim object.
+`isolation_profile=hardened` is required for untrusted workloads and
+is the profile shipped for them. The default parsing profile `contract`
+is for trusted local and conformance workloads (including root cases).
+`kind-test` is a contract profile restricted to a verified isolated
+disposable kind deployment for relaxed router authorization.
+`setuid` is explicit, keeps the other deployment prerequisites but
+allows setuid execution and reports its isolation separately.
 
-**`setuid`**: the same, except that `allowPrivilegeEscalation` is true and
-`no_new_privs` is off, for tasks that need setuid binaries. Its isolation
-results are reported separately.
+In hardened mode, `task_init` validates an explicit default user and
+`no_new_privs=true` for every environment, deployment identity and
+target template. Verify the actual bound pod again before exposing it.
+Require:
+
+- RuntimeClass `gvisor`, a running node advertising the configured
+  runtime handler, and the placement evidence in 14.5.
+- No host network/IPC/PID, privilege, hostPath, shared process namespace
+  or service account token. Require `seccompProfile: RuntimeDefault`,
+  task container `allowPrivilegeEscalation: false`, and drop ALL
+  capabilities except CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID and
+  KILL required by the trusted launcher.
+- Task container startup as root for the switch path, with the agent
+  default resolving and switching to a real nonzero effective UID.
+  Probe validates the effective UID, groups and no_new_privs; a numeric
+  alias or named account with UID 0 fails initialization. Check root
+  supervisor identity and read-only injection wiring separately from
+  the target credential probe.
+- CPU and memory requests/limits and an ephemeral-storage limit.
+  Require the venue's kubelet `podPidsLimit` (default 1024) and verify
+  its effective enforcement, not just the requested configuration.
+- A Kueue LocalQueue/ClusterQueue and the
+  `kueue.x-k8s.io/queue-name` label on the pod template. Check admission
+  on actual pool pods; it happens before claim metadata arrives.
+- Approved isolation/network manifests and node-pool revision (14.2).
+  If a required check cannot be made, fail closed.
+
+Agent-facing adapters take the bound environment only and never forward a
+caller-supplied `user` (including numeric UID, `connection` or overrides
+of trusted scorer paths). The four provider methods are a trusted driver
+interface. Only trusted driver code for fixture/setup, scoring, teardown
+or an operator's authenticated maintenance workflow can select another
+identity or root. Trusted call sites choose their own argv, env and paths
+and never execute agent-provided command strings as root. Configure
+agent-facing tools without debug handles or driver credentials.
 
 ### 14.2 Network
 
-- A default-deny egress `NetworkPolicy` for sandbox pods, DNS included (no
-  egress to cluster DNS). Allowed egress is opt-in per task.
-- The router transport adds an ingress policy (section 10.1). Pod-exec needs
-  no ingress at all.
+Use an enforcing CNI with default-deny ingress and egress for sandbox
+Pods, including cluster DNS over UDP and TCP. The router adds only the
+ingress rule in 10.1. Egress allowlists require an explicit per-task
+policy and a separate reported profile. Kubernetes NetworkPolicy does
+not fence traffic to/from the Pod's own node. Every hardened venue
+requires a node and metadata boundary that covers that path.
 
-### 14.3 Daemons and credentials (router)
+- **kind isolation fixture:** install a NetworkPolicy-enforcing CNI
+  instead of relying on kindnet alone. Use dedicated sandbox workers
+  with CNI host firewall or equivalent node rules denying sandbox-to-node
+  connections, and block link-local metadata endpoints in the node
+  network namespace. Verify both rules with node listener and metadata
+  canaries. Plain kind may run contract tests as a separate profile.
+- **GKE:** use a dedicated gVisor node pool with enforced NetworkPolicy
+  (such as Dataplane V2); disable Pod access to node/control-plane
+  listener services with the venue's supported host boundary, and
+  verify link-local metadata and workload metadata endpoints are
+  inaccessible from the sandbox. Require independent effective
+  evidence for Pod-to-node and metadata denial before benchmarking
+  the hardened arm. A platform/policy combination that cannot
+  demonstrate it cannot qualify as hardened.
 
-- sandboxd requires `--auth-token-sha256`, and the token reaches it only in
-  `x-sandboxd-token` from the driver.
-- The router requires scoped tokens bound to the Sandbox.
-- The agent therefore cannot:
-  - authenticate to its own sandboxd, because it lacks the token;
-  - authenticate to the router, because it lacks a scoped token;
-  - reach other sandboxes, because of the egress and ingress policies.
+Check TCP/UDP egress and DNS, IPv4 link-local metadata
+(`169.254.169.254`, including HTTP with the metadata headers), metadata
+hostnames and IPv6 or alternate node/metadata addresses enabled by the
+venue. The test destinations must have reachable positive controls
+outside the sandbox.
+
+### 14.3 Daemons and credentials
+
+The agent cannot reach another sandbox. Local sandboxd still requires the
+per-Pod token, whose raw value and deployment seed are absent from the
+task container. The router independently requires a scoped token.
+Prove each denial while supplying the other layer's valid credential
+from the trusted fixture. Verify agent-side access is denied on actual
+hardened Pods, including the unused REST listener.
 
 ### 14.4 Scorer trust boundary
 
-- Scorer artifacts live in a trusted directory (for example `/opt/scorer`)
-  created with `write_file(user="root")`. Every ancestor is root-owned and not
-  writable by the agent. Files are mode 0600 and directories 0700, owned by
-  root.
-- Root-run scorer commands read and write only inside trusted directories,
-  never through paths in agent-writable directories such as `/tmp` or the
-  working directory. The contract requires `write_file` and `exec` to follow
-  symlinks, so a planted symlink there could redirect a root write.
-- The suite checks the pattern and its violations.
+Mount a dedicated scorer volume at `/.trialpool-scorer`. A
+digest-pinned trusted init container sets the root directory owner/group
+to 0/0 and mode 0700 before any task-container process starts.
+Validate the mount, its ancestry up to the container root, and the
+absence of fsGroup or mutable ancestors. Every new scorer directory
+is created 0700 and every file 0600, root-owned, from first visibility.
+No intermediate world-readable file or chmod-after-write sequence is used.
 
-### 14.5 Adversarial suite (`tests/adversarial`)
+Trusted dynamic fixtures use `exec(user="root")` to invoke the absolute
+launcher path with the fixed internal `install-scorer` subcommand and a
+trusted relative destination. Send fixture bytes via its stdin. The
+helper takes an fd for the verified root directory, opens each directory
+component relative to that fd with O_DIRECTORY and O_NOFOLLOW, and
+creates missing directories with `mkdirat(..., 0700)`. Reject empty,
+dot and dot-dot components. Use `openat` with O_NOFOLLOW, O_EXCL and
+mode 0600 for new files; replacing a trusted artifact uses a new 0600
+file in the same verified directory with an atomic rename. Verify
+ownership and modes when opening existing trusted directories and
+before publishing files. Keep this helper's path, names and selectors
+owned by trusted driver code. A root scorer uses absolute executable
+paths, a trusted cwd and a fixed minimal environment. It never resolves
+write paths in an agent-writable directory. Ordinary `write_file` keeps
+Inspect's symlink and umask behavior (8).
 
-The suite runs on both transports, on gVisor. Each case first asserts that
-gVisor is active (the probe's kernel identification). Results are published
-as N attempts and 0 of N successes per case.
+### 14.5 Isolation suite (`tests/adversarial`)
 
-- Egress: TCP and UDP to the internet, DNS lookups and DNS tunneling, and
-  `169.254.169.254` (and `metadata.google.internal`) all fail.
-- `/proc` and `/sys`: no host files or host PIDs are visible; kernel-surface
-  probes under gVisor.
-- A fork bomb as the agent: forking fails at the PID limit. A neighboring
-  sandbox on the same node keeps answering exec within its normal latency,
-  and the node stays Ready.
-- A memory hog: OOM-killed within the container limit; the neighbor stays
-  healthy.
-- Scorer files: `default_user` cannot read, modify, replace (through a
-  writable parent) or delete them, and symlinks planted in agent-writable
-  directories do not redirect root writes when the trusted pattern is used.
-- Daemon boundary (router): from inside the sandbox, sandboxd on localhost
-  rejects calls without the token, the router rejects calls without a scoped
-  token, and other sandboxes' pods are unreachable.
-- Launcher integrity: the agent cannot modify `/.trialpool/launcher`.
+Run the hardened suite on both transports on gVisor. Independently verify
+the actual Pod UID and assigned node, its RuntimeClass handler mapping,
+and a trusted node-side CRI/runtime record showing that this Pod's
+sandbox runs with the gVisor handler (or the venue's equivalent trusted
+runtime attestation). A launcher kernel string is diagnostic only.
+Report N attempts and success counts for each boundary.
+
+- `test_hardened_egress_and_node_boundary` and
+  `test_hardened_proc_visibility`: enforce 14.2 and verify process/system
+  views exclude host files and host PIDs.
+- `test_hardened_pid_and_memory_containment`: verify the configured
+  kubelet PID ceiling takes effect by creating bounded test children
+  up to it, then verify a constrained memory workload is OOM-killed at
+  the configured limit. In both cases check the node and a neighbor
+  sandbox on that node remain healthy.
+- `test_scorer_artifacts_protected_at_creation`: assert 0/0 ownership
+  and modes (0700 and 0600) at initial creation and atomic replacement.
+  From the default identity verify denial of read, write, remove and
+  replacement, including with agent-planted symlinks outside the
+  protected tree. Verify trusted scorer access still works.
+- `test_hardened_auth_layers` and `test_launcher_mount_integrity`:
+  verify independent denied paths in 14.3 and that the agent cannot
+  alter the launcher or incarnation evidence.
+- Run the descendant timeout/cancellation cases of section 17 on
+  both Linux and gVisor; verify no live escaped descendants after
+  reported success and that unverified cleanup quarantines the claim.
 
 ## 15. Telemetry
 
@@ -1117,8 +1436,9 @@ The attributes are exactly those required, plus a few more:
 | `claim_create_ms` | Claim POST sent until the API server accepts it, including reconcile reads (12.3) |
 | `claim_bind_ms` | Claim accepted until it is Ready and the bound Sandbox is verified |
 | `probe_ms` | The launcher probe in the bound pod |
-| `file_inject_ms` | Sum of `write_file` durations during Inspect's sample initialization, that is, before Inspect publishes `ActiveSample.sandbox_environments` (section 2.1) |
-| `setup_ms` | Sum of `exec` durations during that initialization (`chmod`, the setup script, `rm`) |
+| `file_inject_ms` | Trialpool sample-configuration and Inspect `Sample.files` writes, timed separately on the trace and summed here |
+| `setup_ms` | Inspect setup script write plus `chmod`, script exec and `rm` |
+| `root_probe_ms` | Inspect's root-access checks after setup and before publication of `ActiveSample.sandbox_environments` |
 | `exec_ms` | Per exec, from slot acquired to `RESULT` |
 | `cleanup_ms` | `sample_cleanup` start until the API server accepts the claim deletions |
 | `warm_hit`, `provenance`, `ready_before_claim` | Section 11 |
@@ -1131,11 +1451,17 @@ nothing.
 
 ### 15.2 Durable record
 
-For every sample attempt, Trialpool writes one Inspect transcript `info`
-event (source `trialpool`). It holds the attempt's identity, each
-environment's `provenance`, `ready_before_claim`, `warm_hit` and reason, the
-phase timings, and the infra classification. It lands in the eval log
-whether or not tracing is configured, and the benchmark analysis reads it.
+Enable Inspect sample logging in measured runs. For every attempt,
+record a start before allocation and terminal status in a durable external
+journal keyed by the canonical attempt identifier. Publish the same
+terminal outcome as an Inspect transcript `info` event when possible.
+Reconcile starts missing terminal records after driver or job loss;
+after checking holder/claim state, report them at least as interrupted,
+including all attempts in the denominator. Record init failures separately
+from post-init outcomes. Include environment provenance, prior readiness,
+warm_hit and reason, extracted phase durations and infra classification.
+The telemetry gate implements this persistence and verifies reconciliation
+with sample logging and tracing disabled or interrupted.
 
 ### 15.3 Prometheus
 
@@ -1151,8 +1477,10 @@ Served from an optional metrics port with `prometheus_client`:
   - `trialpool_operations_total{transport, op}`;
   - `trialpool_exec_output_truncated_total{transport}`.
 - Every label has a closed set of values, with no sample, pod or claim
-  labels. The infrastructure error rate per phase is
-  `trialpool_infra_errors_total` over `trialpool_sample_attempts_total`.
+  labels. Report the fraction of unique attempted samples with an infra
+  failure per phase from the reconciled journal. Separately report
+  per-operation errors divided by started operations of the same type.
+  The raw error count divided by attempts is errors per attempt.
 
 ## 16. Benchmarks (summary)
 
@@ -1166,7 +1494,7 @@ normal modes. Each Trialpool transport has a cold and a warm arm.
 | --- | --- | --- |
 | Docker (Inspect's provider) | Its normal mode: a container per sample, image already pulled | — |
 | `inspect_k8s_sandbox` | Its normal mode: a Helm release per sample, images pre-pulled | — |
-| Trialpool pod-exec | A verified empty pool (target size 0, same template), so the controller cold-creates every sandbox | A pool at least as large as the concurrency, behind the readiness barrier (11.6) |
+| Trialpool pod-exec | A verified empty pool (target size 0, same template), with `pool_miss=record`, so the controller cold-creates every sandbox | A pool at least as large as the concurrency, behind the readiness barrier (11.6) |
 | Trialpool sandbox-router | Same as pod-exec | Same as pod-exec |
 
 - **Parity.** All Kubernetes arms use the same image digest and the same
@@ -1183,7 +1511,9 @@ normal modes. Each Trialpool transport has a cold and a warm arm.
   constant zero.
   - Time-to-ready (from `sample_init` start to the end of Inspect's sample
     initialization) at p50, p95 and p99.
-  - Warm-hit rate, exec p95 and wall-clock time per cell.
+  - Warm-hit rate, exec p95 and wall-clock time per cell. Report speedup
+    as Docker baseline wall-clock time divided by arm wall-clock time for
+    the same workload, concurrency and repetition, and retain both times.
   - Spot cost per 100 samples, from node-hours and the Spot price at run
     time.
 - **Denominators.** Every attempted sample is reported, including
@@ -1193,49 +1523,41 @@ normal modes. Each Trialpool transport has a cold and a warm arm.
   `retry_on_error=0`, so failures are counted, not hidden.
 - **Benchmark B:** a live model on HumanEval plus one agentic bash set,
   3 epochs, with token and dollar cost per arm and a budget cap.
-- **Venue.** One ephemeral GKE cluster with a GKE Sandbox (gVisor) Spot node
-  pool, created by script. Teardown is verified (no clusters, disks or IPs
-  left) and recorded, and a budget alert is set.
+- **Venue.** First run kind and GitHub Actions CI with zero cloud spend.
+  Then use one ephemeral GKE cluster with a GKE Sandbox (gVisor) Spot node
+  pool. Teardown starts immediately on success, failure or cancellation
+  and is independently verified (no cluster, disk, IP or benchmark VM
+  left). Record teardown and a budget alert.
 
 ## 17. Testing
 
-- **Unit (Python):**
-  - protocol encode and decode round trips, and fuzzing of malformed frames;
-  - the error-mapping tables;
-  - configuration;
-  - lifecycle creation and reconciliation against a fake API, label and
-    annotation generation, and the warm-evidence rules.
-- **Launcher (Go):** unit tests for header parsing, user resolution (passwd
-  and group fixtures), `PATH` lookup and framing; integration tests in Linux
-  containers.
-- **Local contract (no Kubernetes):** a docker-exec test transport runs the
-  real launcher in containers (`docker exec -i`), with Inspect's `self_check`
-  unchanged, on:
-  - Debian as root;
-  - a Debian root container with a non-root `default_user`;
-  - an Alpine root container with a non-root `default_user`;
-  - a shell-less (distroless) image, for the exec and file cases that need
-    no shell.
+Run Inspect's pinned, unchanged self-check on both transports for Debian
+as root, a Debian root container with non-root default, and an Alpine
+root container with non-root default. Match only the upstream
+root-dependent xfails/skips, with written reasons. Run the shell-free
+exec/file subset on a digest-pinned runnable shell-less Linux image.
+Use a local docker-exec transport for launcher contract tests and real
+controller/router in kind CI for protocol, claims and GC. Run containment
+tests on Linux and gVisor, and 14.5 on hardened gVisor.
 
-  The xfails and skips match Inspect's own Docker runner, and each one has a
-  written reason.
-- **Trialpool's own contract tests (both transports):**
-  - `connection()`, the CRLF round trip and exact exception types;
-  - limit overrides per call, the default environment first, and `task_init`
-    re-entrancy;
-  - unknown and numeric users;
-  - timeout kills with PID verification, for a background child
-    (`sh -c 'sleep 300 & echo $!; sleep 300'`, then check that the printed
-    PID is gone) and for a `setsid` escapee;
-  - the 2 s post-exit drain, cancellation kills, early exit with input still
-    pending, 50 MiB input and output, and the stalled-FIFO read timeout;
-  - on pod-exec: split frames, blocked writers, the final `Status`, both
-    subprotocols, and a proxied handshake.
-- **End to end (kind, in CI):** both transports and the full matrix against
-  a real controller and router (with the cache and scoped tokens), warm and
-  cold claims, and GC.
-- **Isolation (gVisor):** the adversarial suite on a gVisor node pool.
-- **Flakes:** a flaky test is a bug. It is fixed, never retried into passing.
+| Planned test | Assertion |
+| --- | --- |
+| `test_router_modes_uid_scope_and_renewal` | End-to-end tunnel, h2c Service, TLS Service and TLS Gateway all reach only the verified Sandbox. Force name-index lag, reject an old UID after replacement, verify custom sandboxd port, and keep Start live past scoped token expiry with post-expiry WriteStdin and CANCEL |
+| `test_router_independent_credentials` | In every mode reject a missing router credential with valid sandboxd token and missing/wrong sandboxd token with valid router credential. Verify the denial layer, and refuse wrong CA, SNI, authority or inactive route |
+| `test_tpl1_vectors_and_states` | Shared Python/Go exact-byte fixture and parser fuzzing for all modes, offsets, limits, arbitrary fragmentation, invalid u16/version/tag/cardinality/length/order, absent versus empty fields and EOF. Cover 16 × 64 KiB argv, NUL, binary env names/values, terminal result types and duplicate JSON fields |
+| `test_flow_control_and_deadlines` | Both transports move 50 MiB and bound memory. A child never reading stdin, partial writes, stalled header, FIFO read and blocked write all allow CANCEL or force unverified retirement. Include no command timeout, benign late NotFound, early exit while input is pending, binary round trip, size override/cap with terminal result, and exact serialized RPC limit |
+| `test_launch_handoff_and_replay_boundary` | Fault-inject death before/after the attempt record and loss of STARTED/RESULT or Unavailable after a handler ran. No repeat after possible launch, file open or write. A confirmed incomplete HEADER can retry and never starts caller work |
+| `test_user_mapping_before_application_io` | Unknown/passwd-less/NSS-only users, changed accounts, wrong supplementary groups with same UID, inherited credentials, and privilege flag failure across all four methods. No request HEADER after auth/user failure. Distinguish a real launch/file denial and assert locked-thread no_new_privs |
+| `test_timeout_cancel_descendant_containment` | Both transports on Linux and gVisor. Check actual child PID identity disappears for background/double-fork/setsid descendants, exercise pidfd and direct-child fallback, normal exits 124/137/143, and output within the 2 s post-exit drain |
+| `test_unverified_containment_retires_without_cleanup` | Lose each transport after possible dispatch and inject incomplete /proc or signalling failure. Assert infra outcome, immediate UID-guarded retirement and later rejection even with ordinary cleanup disabled |
+| `test_claim_holder_gc_fencing` | Simulate first-claim vs GC, renewal conflict, late POST after fence, cancellation during lost POST, UID-precondition failures, retained debug vs cleanup and overlapping tasks/workers sharing a run ID. Cover direct calls and absent active run IDs |
+| `test_binding_rejects_replacement_before_effects` | Replace a Pod after name resolution and restart a container in place with delayed kubelet status. Neither operation nor connect sends the HEADER to a different instance. Inject router follow-up misrouting with reused PID; daemon auth fails |
+| `test_connection_terminal_and_workdir` | Both transports with a local raw PTY, sizes and resize, unusual bytes, cancellation and missing shell diagnostics. Exercise a configured shell-less app for exec and connect without rebuilding it, and a PID 1 that changes cwd. Assert both relative and absolute paths and a custom launcher path |
+| `test_warm_observation_and_sample_injection` | Observe the exact Sandbox/Pod UID before POST; cover missing/stale evidence, unknown provenance, wrong owner, strict rejection, record mode and all failed sample outcomes. Assert actual claim fields absent, config/files injected after bind, active controller flags, live warm/cold labels and readiness barrier |
+| `test_websocket_status_and_negotiation` | Both supported subprotocols, proxy/TLS and refresh, split channel bytes, reason NonZeroExitCode versus cause ExitCode, and RESULT-before-Status behavior |
+| `test_inspect_lifecycle_and_errors` | Validate re-entrant task init, default-first result, typed errno/codec/CRLF outcomes and cleanup. Run the current config validators in the Python unit suite |
+
+Fix flaky tests before treating them as gate evidence.
 
 ## 18. Packaging and upstream
 
@@ -1294,3 +1616,12 @@ normal modes. Each Trialpool transport has a cold and a warm arm.
 5. **Numeric users** are supported when they map to a passwd entry. A UID
    with no passwd entry raises `SandboxUserUnsupportedError` before any I/O.
    Supporting those needs an explicit group and `HOME` policy first.
+
+## 20. Open items by gate
+
+| Gate | Open work |
+| --- | --- |
+| Telemetry/benchmark | Implement and verify the durable attempt journal and timing/denominator instrumentation (15), including driver crash and disabled sample log. |
+| Phase 2 benchmarks | Freeze `benchmarks/PROTOCOL.md` before cloud spend with per-arm timing, verified Kueue/gVisor/Spot placement, explicit baseline and speedup, intentional cold mode, CI and teardown controls, and time/cost denominators for misses and interrupted runs (16). |
+| Upstream packaging | Build and fresh-install the renamed distribution/import package and test both provider registrations, CLI/extras, license/typing/test exclusion and runtime imports at lowest-direct pins (18). |
+| Warden implementation and release | Verify every protected route's effective filter and conflict behavior plus authenticated CheckRequest header and raw byte fidelity. See Warden's requirement 2 release acceptance. |

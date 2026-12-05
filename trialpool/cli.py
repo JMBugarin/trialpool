@@ -3,7 +3,7 @@
 Subcommands (DESIGN.md, section 12):
 
 * ``gc --run-id RUN``: delete the claims a crashed run left behind;
-* ``connect``: open an interactive shell in a sample's sandbox;
+* ``connect --handle HANDLE``: open a terminal for a verified sandbox instance;
 * ``template check``: verify a SandboxTemplate has the launcher wiring.
 
 They land with the lifecycle milestone. Until then each one exits with
@@ -33,12 +33,8 @@ def _parser() -> argparse.ArgumentParser:
     gc.add_argument("--force", action="store_true", help="delete even if the run looks live")
     gc.add_argument("--dry-run", action="store_true", help="list, do not delete")
 
-    connect = commands.add_parser("connect", help="open a shell in a sample's sandbox")
-    connect.add_argument("--claim", required=True)
-    connect.add_argument("--environment", default="default")
-    connect.add_argument("--user")
-    connect.add_argument("--namespace")
-    connect.add_argument("--context")
+    connect = commands.add_parser("connect", help="open a terminal for a verified sandbox instance")
+    connect.add_argument("--handle", required=True)
 
     template = commands.add_parser("template", help="SandboxTemplate checks")
     template_commands = template.add_subparsers(dest="template_command", required=True)

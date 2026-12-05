@@ -20,8 +20,10 @@ integration.
   conformance suite on both transports, including per-user file permissions
   through symlinks and the read-size limit.
 - **Two transports, one behavior.**
-  - `pod-exec` uses the Kubernetes exec API and works with any unmodified
-    image, even one with no shell. No daemon runs in the sandbox.
+  - `pod-exec` uses the Kubernetes exec API with unmodified runnable
+    Linux images, including shell-less images, on amd64 or arm64. No
+    daemon runs in the sandbox. See the template prerequisites in
+    [the launcher specification](DESIGN.md#4-the-launcher).
   - `sandbox-router` goes through agent-sandbox's sandboxd and router, with
     authentication on every call.
   - Both drive the same small launcher binary, which the pod template adds
@@ -54,6 +56,7 @@ def my_eval() -> Task:
 # trialpool.yaml
 transport: pod-exec          # or sandbox-router (then add a router: section)
 namespace: evals
+isolation_profile: hardened  # use the hardened deployment for untrusted workloads
 pool_miss: error             # the default: fail rather than cold-start
 environments:
   default:
@@ -63,17 +66,16 @@ environments:
 
 Secrets never go in this file, because Inspect writes the sandbox
 configuration into the eval log. Router credentials are read from
-environment variables (`TRIALPOOL_SANDBOXD_TOKEN` and
-`TRIALPOOL_ROUTER_SIGNING_KEY` by default).
+environment variables. `TRIALPOOL_SANDBOXD_TOKEN` holds the seed for
+per-Pod tokens and `TRIALPOOL_ROUTER_SIGNING_KEY` holds the scoped token
+signing seed by default.
 
 ## Requirements
 
 - The agent-sandbox controller v1.0.13 or later, with its extensions (the
   `SandboxTemplate`, `SandboxClaim` and `SandboxWarmPool` CRDs).
-- Templates that include the Trialpool launcher (`deploy/launcher/`): an
-  init container, an `emptyDir` volume and a read-only mount. The task image
-  itself needs nothing. Running as another user needs the container to run
-  as root.
+- Templates with the launcher init container, read-only mount and startup
+  wiring. Running as another user needs the container to run as root.
 - For `sandbox-router`: sandboxd in the template (agent-sandbox's
   inject-the-binary topology) and the router with its pod cache enabled.
 
