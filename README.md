@@ -20,18 +20,22 @@ integration.
   conformance suite on both transports, including per-user file permissions
   through symlinks and the read-size limit.
 - **Two transports, one behavior.**
-  - `pod-exec` uses the Kubernetes exec API (websocket protocol v5, which can
-    close stdin) and works with any image that has `/bin/sh`.
-  - `sandbox-router` goes through agent-sandbox's sandboxd and router.
-  - Both run the same in-sandbox bootstrap, so users, environment, working
-    directory and timeouts behave the same way.
-- **Honest warm pools.** Every sample records `warm_hit`. A strict mode fails
-  a sample instead of quietly cold-starting it, so warm numbers stay warm.
-- **Crash-safe.** Claims have deterministic names and carry run, task and
-  sample labels, and `trialpool gc --run-id` removes what a crashed run left
-  behind.
-- **Isolated.** The manifests cover gVisor runtime, default-deny egress and
-  Kueue quotas, and an adversarial suite tests them from the agent's side.
+  - `pod-exec` uses the Kubernetes exec API and works with any unmodified
+    image, even one with no shell. No daemon runs in the sandbox.
+  - `sandbox-router` goes through agent-sandbox's sandboxd and router, with
+    authentication on every call.
+  - Both drive the same small launcher binary, which the pod template adds
+    through an init container. Users, environment, working directory,
+    timeouts and process cleanup therefore behave the same way.
+- **Honest warm pools.** Every sample records `warm_hit` with the evidence
+  behind it. By default a sample fails instead of quietly cold-starting, so
+  warm numbers stay warm.
+- **Crash-safe.** Claims have deterministic names, carry run, task and
+  sample labels, and expire on their own. `trialpool gc --run-id` removes
+  what a crashed run left behind.
+- **Isolated.** The manifests cover the gVisor runtime, default-deny egress,
+  memory and PID limits, authenticated daemons and Kueue quotas, and an
+  adversarial suite tests them from the agent's side.
 - **Measured.** OpenTelemetry spans and Prometheus metrics per phase, plus a
   benchmark protocol that is frozen before any cloud run.
 
@@ -48,9 +52,9 @@ def my_eval() -> Task:
 
 ```yaml
 # trialpool.yaml
-transport: pod-exec          # or sandbox-router
+transport: pod-exec          # or sandbox-router (then add a router: section)
 namespace: evals
-pool_miss: error             # fail rather than cold-start
+pool_miss: error             # the default: fail rather than cold-start
 environments:
   default:
     warm_pool: python-312    # a SandboxWarmPool in the namespace
@@ -58,23 +62,26 @@ environments:
 ```
 
 Secrets never go in this file, because Inspect writes the sandbox
-configuration into the eval log. Router tokens are read from environment
-variables (`TRIALPOOL_SANDBOXD_TOKEN` by default).
+configuration into the eval log. Router credentials are read from
+environment variables (`TRIALPOOL_SANDBOXD_TOKEN` and
+`TRIALPOOL_ROUTER_SIGNING_KEY` by default).
 
 ## Requirements
 
-- Kubernetes 1.30 or later (for exec protocol v5).
 - The agent-sandbox controller v1.0.13 or later, with its extensions (the
   `SandboxTemplate`, `SandboxClaim` and `SandboxWarmPool` CRDs).
-- Task images with a POSIX `/bin/sh`. Per-user operations also need the
-  container to run as root, plus one of `setpriv`, `runuser` or `su`. Timed
-  commands need `timeout` (GNU coreutils or BusyBox).
+- Templates that include the Trialpool launcher (`deploy/launcher/`): an
+  init container, an `emptyDir` volume and a read-only mount. The task image
+  itself needs nothing. Running as another user needs the container to run
+  as root.
+- For `sandbox-router`: sandboxd in the template (agent-sandbox's
+  inject-the-binary topology) and the router with its pod cache enabled.
 
 ## Design
 
 [DESIGN.md](DESIGN.md) holds the specification:
 - the contract mapping;
-- the bootstrap protocol;
+- the launcher and its protocol;
 - both transports;
 - warm-pool and lifecycle rules;
 - isolation;
@@ -92,7 +99,9 @@ pytest
 ```
 
 The end-to-end suites (Inspect conformance on kind, isolation on gVisor) are
-described in DESIGN.md, section 14, and land with their milestones.
+described in DESIGN.md, section 17, and land with their milestones.
+`dev/check-wheel.sh` and `dev/check-nested-build.sh` verify the built
+package outside the checkout, standalone and in the upstream layout.
 
 ## License
 

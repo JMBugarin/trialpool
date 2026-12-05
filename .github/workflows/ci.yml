@@ -34,3 +34,36 @@ jobs:
         run: uv run --no-sync mypy
       - name: Unit tests
         run: uv run --no-sync pytest
+
+  lowest-dependencies:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+      - name: Install the lowest direct versions
+        run: |
+          uv venv
+          uv pip install --resolution lowest-direct -e ".[test]"
+          uv pip list
+      - name: Unit tests
+        run: uv run --no-sync pytest
+
+  package:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+      - name: Build the sdist and wheel
+        run: uv build
+      - name: Install the wheel outside the checkout
+        run: dev/check-wheel.sh dist/*.whl 3.12
+      - name: Build and install the upstream (nested) layout
+        run: dev/check-nested-build.sh 3.12
