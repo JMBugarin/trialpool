@@ -328,6 +328,23 @@ Images for other OS/architectures or templates providing no writable
 per-incarnation state are outside the implemented matrix. Inspect's
 shell-based setup scripts still require a shell in the image (section 2.1).
 
+**Subcommands and settings.** The binary runs `serve` (5.1),
+`boot -- [program...]`, `install DEST` (the init container's verified
+copy), `install-scorer PATH` (14.4) and `version`. The trusted template
+sets the deployment settings in the task container's environment:
+`TRIALPOOL_CONTAINER_NAME` (a DNS label, required by `serve`),
+`TRIALPOOL_POD_UID_FILE` (default `/.trialpool-meta/uid`),
+`TRIALPOOL_INSTANCE_DIR` (default `/.trialpool-instance`) and
+`TRIALPOOL_EXTRA_GIDS` (section 6). Settings paths must be absolute. `boot`
+with no program stays resident as a minimal init that reaps orphans and
+exits 0 on TERM or INT; below another init it marks itself a child
+subreaper. Kubernetes creates a new container, with a fresh writable
+layer, for every restart. Docker's `restart` reuses the layer. Under runc
+`boot` then finds its earlier record and refuses to start, so the
+container stays down. gVisor keeps root-filesystem changes in its own
+overlay and drops them on restart, so `boot` creates a new instance, which
+the host fences before BIND. The contract suite checks both.
+
 ## 5. Launcher protocol (TPL/1)
 
 ### 5.1 Invocation
@@ -369,7 +386,11 @@ channel for launcher failures, with no request data or credentials.
 
 Each payload starts with `version:u16 = 1` followed by zero or more
 `tag:u8 | length:u32 | value[length]` fields with no padding or trailer.
-Order is arbitrary except that repeated ARGV fields preserve argv order.
+Receivers accept any field order, except that repeated ARGV fields
+preserve argv order. The host writes fields in ascending tag order.
+`tests/vectors/tpl1.json` holds exact-byte vectors and rejections for
+BIND, HEADER, launcher frame streams, HELLO and RESULT; the Go launcher
+and the Python host both check all of them.
 Fields are singletons except ARGV and ENV. Unknown tags, duplicates of
 singletons and fields outside their allowed frame/mode are malformed.
 
@@ -401,7 +422,11 @@ Omitted user and CWD remain distinct from empty fields, which are errors.
 ### 5.4 RESULT
 
 RESULT is the last frame. It has exactly these keys. Receivers reject
-duplicate keys, unknown fields, bad types and inconsistent values.
+missing, duplicate and unknown keys, bad types and inconsistent values.
+Only keys the table allows to be null may be null: `op`, `exit_code`,
+`signal`, `error`, `cleanup` and `probe`, and inside their objects
+`errno`, `syscall` and `survivors`. Integers are JSON integers within the
+signed 64-bit range; floats, NaN and infinities are rejected.
 
 | Key | Value |
 | --- | --- |
@@ -478,10 +503,15 @@ data frames on the launcher, prioritize control frames between complete
 frames and continuously drain output on the host. Send CREDIT before
 waiting for output space when pending consumption would exhaust host
 credit. A serialized host writer gives CANCEL priority immediately after
-any partially sent frame, including a partially sent HEADER. It discards
-queued unsent DATA. A blocked or ambiguous write aborts the session and
-triggers the decision in 7.6 rather than attempting to splice or replay a
-frame.
+any partially sent frame and discards queued unsent DATA. If cancellation
+arrives while a HEADER is partially sent, the host ends its input instead
+(a v5 half-close, otherwise closing the stream). An incomplete HEADER can
+never start an operation, so this is provably effect-free and needs no
+fence even when no RESULT follows; a launcher that sees it answers
+`error/badheader` with `effects=none`. Fragment writes are never
+interrupted, so cancellation takes effect between fragments. A blocked or
+ambiguous write aborts the session and triggers the decision in 7.6
+rather than attempting to splice or replay a frame.
 
 ### 5.6 Deadlines and probe
 
@@ -498,12 +528,16 @@ frame.
   nonpositive. Floor that budget to integer milliseconds; round a positive
   command timeout up to integer milliseconds. Exec's explicit command
   deadline must fit strictly inside BUDGET_MS; reject an incompatible
-  timeout before dispatch. A silent exec
+  timeout before dispatch with `TransportError` kind `lifetime_exceeded`.
+  BUDGET_MS reserves 2 s per HEADER fragment. A silent exec
   without a timeout may live until the hard budget. Silence by itself
   during execution is no proof of failure.
 - For each transport fragment the host allows at most 2 s for its write
-  (including a WriteStdin RPC response). The host waits through the
-  operation deadline plus the 20 s termination reserve. On external
+  (including a WriteStdin RPC response). A fragment is at most 256 KiB
+  plus a 5-byte frame head, and DATA payloads are at most 256 KiB, so the
+  allowance needs 128 KiB/s of throughput. The host waits through the
+  operation deadline (the command timeout when exec has one, otherwise
+  BUDGET_MS) plus the 20 s termination reserve. On external
   cancellation or a host deadline, reserve up to 2 s for an in-flight
   fragment, 2 s for CANCEL, 5 s for TERM, 5 s for kill/verification and
   2 s for final acknowledgement, with 4 s scheduling margin. A failed
@@ -530,7 +564,13 @@ files. Exact account name wins over a numeric lookup. Otherwise an ASCII
 decimal UID must map to a passwd entry. NSS-only users, unknown names,
 passwd-less UIDs and an unestablishable account group set are unsupported.
 For an explicit account use its passwd UID/GID and supplementary gids for
-that name from the group file, as a set of distinct gids. For an absent
+that name from the group file, plus `TRIALPOOL_EXTRA_GIDS` (the Pod's
+`supplementalGroups` and `fsGroup`, which Kubernetes adds to the
+container's initial process and the trusted template lists), as a set of
+distinct gids. Group sets are compared as the effective group set: the
+effective GID plus the supplementary list, sorted and unique. Runtimes
+differ on whether the supplementary list repeats the primary GID, and
+that difference grants nothing. For an absent
 user preserve all inherited UID/GID triples, supplementary groups and the
 inherited environment. Driver substitutes `default_user` before BIND when
 configured. Refuse explicit user strings that cannot be represented by
@@ -602,6 +642,18 @@ output or a verified changed executable for that same process), report
 missing or even observed STARTED. File STARTED follows the typed open
 record and the probe has no STARTED.
 
+Stage 1 names its task `tp/stage1` (`PR_SET_NAME`) at startup. `execve`
+replaces the name with the executable's basename, which never contains
+`/`, only after its point of no return. The supervisor reads the name of
+the exited, still unreaped leader, so a changed name is the "verified
+changed executable" evidence above.
+
+The host's diagnostics in failed results take the forms
+`trialpool: cannot change directory to DIR: REASON`,
+`trialpool: PROGRAM: command not found` and
+`trialpool: cannot execute PROGRAM: REASON`, where REASON is the Linux
+`strerror` text for the reported errno.
+
 | Launcher result | Inspect result |
 | --- | --- |
 | `cwd` with ENOENT or ENOTDIR | Failed `ExecResult` with 127 and a diagnostic naming the directory |
@@ -657,7 +709,14 @@ the executed program. Stage 0 never targets its own group.
    and the final complete /proc traversal finds no live descendants.
    An incomplete traversal, failed verification, unresolved signal error
    or surviving process is containment unverified. Report the known
-   survivor count or null if unknown.
+   survivor count or null if unknown. A killed process can take a moment
+   to become reapable, so the reap and ECHILD check repeat until the step
+   deadline, or at least 500 ms. A zombie leader whose other threads have
+   not been released is still live: read `Threads:` from
+   `/proc/<pid>/status`, which gVisor reports even where it hides
+   `/proc/<pid>/task` of a zombie leader. A read failure other than the
+   process being gone counts as live. The launcher writes the reason for
+   an unverified outcome to its diagnostic stderr.
 
 Only a verified `timeout` from the exec command timer gives
 `SandboxTimeoutError(reason="command", truncated_output=...)`. A deadline
@@ -690,7 +749,11 @@ with `--no-sandbox-cleanup`. If the API is unreachable, keep the environment
 fenced, record pending retirement for GC where the API is reachable, and
 let the controller's hard lifecycle expiry bound the remaining exposure.
 A definitive no-effect response only fences the environment if it also
-reports binding, integrity or infrastructure failure.
+reports binding, integrity or infrastructure failure. Any launcher
+protocol violation or integrity failure (an inconsistent RESULT, bytes
+after RESULT, a nonzero launcher status) and an instance mismatch fence as
+well, even before dispatch: a launcher that breaks TPL/1 or answers for
+another incarnation is not trusted with later operations.
 
 ### 7.7 Output limits and decoding
 
@@ -747,7 +810,10 @@ opens the caller's path.
 | Launcher, protocol, binding, or containment failure | `TransportError` |
 
 Use `OSError(errno, strerror, path)` for errno mappings, preserving the
-original caller path and Python's resulting subclass.
+original caller path and Python's resulting subclass. Map the Linux errno
+to the host's by symbolic name (ELOOP is 40 on Linux and 62 on macOS), so
+the subclass is right on any driver host; a name the host lacks gives a
+plain `OSError` with the Linux number and message.
 
 ## 9. Pod-exec transport
 
@@ -1263,7 +1329,7 @@ attempt/claims; it never resumes the old command. Respect
 | Claim POST definite 400, 403 or 422; missing template; InvalidMetadata | `ConfigurationError`, roll back owned claims |
 | Bind timeout, router readiness failure, strict pool miss | Bind-phase `InfraError` or `PoolMissError`, roll back |
 | Invalid configured user or launcher setup | `SandboxUserUnsupportedError` or probe-phase infrastructure/configuration error as appropriate, roll back |
-| Definite pre-dispatch transient failure, or proof that no full valid HEADER could reach the launcher | Retry up to twice with backoff using a fresh, verified session within the original deadline. Applies to all modes |
+| Definite pre-dispatch transient failure, or proof that no full valid HEADER could reach the launcher | Retry up to twice, after 0.5 s and 1 s, using a fresh, verified session within the original deadline. Applies to all modes. `timeout_retry=False` suppresses retries of connect and response timeouts |
 | Valid RESULT proving no effects | Follow its typed outcome. Retry a transient infrastructure error only if the binding remains valid and containment is verified where applicable |
 | Ordinary authorization denial | Terminal after the one pre-dispatch credential refresh where defined. No auth replay after possible effects |
 | Possibly dispatched request without definitive RESULT, including Unavailable, broken header acknowledgement or session loss | No replay or truncation rewrite. Retire under 7.6 and raise `TransportError` |
@@ -1280,7 +1346,13 @@ Unavailable cannot prove it. File reads can affect FIFOs/devices and
 writes can have partial effects, so the same rule applies to both.
 Disable transport-level replays. Use `TransportError` (also Inspect's
 `SandboxUnavailableError`) for unavailable machinery, with
-`retryable=false` unless explicit no-effect evidence applies.
+`retryable=false` unless explicit no-effect evidence applies. Its `kind`
+names the cause: `connect`, `no_response`, `write_failed`,
+`session_lost`, `protocol`, `integrity`, `containment_unverified`,
+`instance_mismatch`, `binding`, `unbound`, `lifetime_exceeded`,
+`launcher_<error kind>`, or `fenced` for a session closed by another
+session's fence. Later calls on a fenced environment repeat the fencing
+kind.
 
 ## 14. Isolation
 
@@ -1540,6 +1612,44 @@ Use a local docker-exec transport for launcher contract tests and real
 controller/router in kind CI for protocol, claims and GC. Run containment
 tests on Linux and gVisor, and 14.5 on hardened gVisor.
 
+Implemented so far:
+
+- `tests/unit/test_protocol.py` and `launcher/internal/proto/vectors_test.go`
+  check the shared vectors (5.3), with every split offset and fuzzing in
+  Python and one-byte reads in Go.
+- `tests/unit/test_core.py` drives the session core against a scripted
+  launcher, covering the failure paths a correct launcher never takes:
+  frame order and credit violations, bytes after RESULT, nonzero launcher
+  status, write failures on each HEADER fragment, lost acknowledgements,
+  retries, partial-HEADER cancellation and fencing.
+- `tests/contract` (`TRIALPOOL_CONTRACT=1`) runs Inspect's unchanged
+  self-check against the real launcher through
+  `docker exec -i CONTAINER /.trialpool/launcher serve`. Containers start
+  as the template starts them: `boot` as PID 1, the launcher and Pod UID
+  file copied in before start, no network. The configurations are Debian
+  as root (upstream's two xfails and one skip), and Debian and Alpine
+  with a non-root default (no xfails). Images are pinned by digest and the
+  accounts come from upstream's own Dockerfile steps. The shell-free
+  subset runs on `registry.k8s.io/pause:3.10`, which has no shell and no
+  passwd file, started as `0:0` as a hardened template starts it: the
+  image's USER 65535 cannot create the instance record in the root layer
+  (section 4). Every explicit user is unsupported there. Group-set tests
+  compare the probe and `id -G` with `docker exec -u` for root-started and
+  natively non-root containers, with `--group-add` standing in for the
+  Pod-level groups (section 6). Core contract tests cover incarnation
+  fencing, restarts (section 4), cancellation containment, TERM-ignoring
+  timeouts, 24 concurrent sessions, output tails, retries and session
+  loss. CI runs them on amd64 and arm64 under runc and runsc
+  (`TRIALPOOL_CONTRACT_RUNTIME`).
+- `dev/launcher-itest.sh` runs the Go unit and Linux integration suites as
+  root in a throwaway container, under runc, runsc and the race detector.
+  It mounts the repository read-only for the shared vectors. The
+  integration tests also build a launcher linked with
+  `-X .../serve.forceFallback=pidfd,children`, which forces the
+  non-pidfd and direct-child containment paths; release builds leave it
+  empty. gVisor comes from its release apt channel, and CI logs
+  `runsc --version`.
+
 | Planned test | Assertion |
 | --- | --- |
 | `test_router_modes_uid_scope_and_renewal` | End-to-end tunnel, h2c Service, TLS Service and TLS Gateway all reach only the verified Sandbox. Force name-index lag, reject an old UID after replacement, verify custom sandboxd port, and keep Start live past scoped token expiry with post-expiry WriteStdin and CANCEL |
@@ -1580,7 +1690,7 @@ Fix flaky tests before treating them as gate evidence.
     `packages/` if the maintainers prefer, and is built by upstream's image
     pipeline.
 - **Dependencies.** Every directly imported package is declared:
-  - `inspect_ai>=0.3.295,<0.4`;
+  - `inspect_ai>=0.3.295,<0.4` and `anyio>=4.14.2,<5`;
   - `k8s-agent-sandbox[async,grpc]>=1.0.13,<2`;
   - `kubernetes_asyncio>=33.3,<37` and `aiohttp>=3.14,<4`;
   - `grpcio>=1.83`;
@@ -1621,6 +1731,7 @@ Fix flaky tests before treating them as gate evidence.
 
 | Gate | Open work |
 | --- | --- |
+| `trialpool connect` | Host side of connect mode (PTY bytes, RESIZE, the CLI session) over both transports. The launcher side exists; the host core implements exec, read, write and probe. |
 | Telemetry/benchmark | Implement and verify the durable attempt journal and timing/denominator instrumentation (15), including driver crash and disabled sample log. |
 | Phase 2 benchmarks | Freeze `benchmarks/PROTOCOL.md` before cloud spend with per-arm timing, verified Kueue/gVisor/Spot placement, explicit baseline and speedup, intentional cold mode, CI and teardown controls, and time/cost denominators for misses and interrupted runs (16). |
 | Upstream packaging | Build and fresh-install the renamed distribution/import package and test both provider registrations, CLI/extras, license/typing/test exclusion and runtime imports at lowest-direct pins (18). |
