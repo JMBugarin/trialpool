@@ -1,0 +1,39 @@
+"""Contract tests run the real launcher in local containers.
+
+They need ``TRIALPOOL_CONTRACT=1``, a docker CLI whose current context runs
+Linux containers, and either ``TRIALPOOL_LAUNCHER_BINARY`` or a Go toolchain.
+``TRIALPOOL_CONTRACT_RUNTIME`` selects a Docker runtime such as ``runsc``.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from tests.contract.docker_launcher import build_launcher, docker
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    if os.environ.get("TRIALPOOL_CONTRACT") == "1":
+        return
+    skip = pytest.mark.skip(reason="set TRIALPOOL_CONTRACT=1 to run launcher contract tests")
+    for item in items:
+        if "tests/contract/" in str(item.path):
+            item.add_marker(skip)
+
+
+@pytest.fixture(scope="session")
+def launcher_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return build_launcher(tmp_path_factory.mktemp("launcher"))
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _remove_leftover_containers() -> Iterator[None]:
+    yield
+    if os.environ.get("TRIALPOOL_CONTRACT") == "1":
+        ids = docker("ps", "-aq", "--filter", "label=trialpool-contract=1", check=False).split()
+        if ids:
+            docker("rm", "-f", *ids, check=False)

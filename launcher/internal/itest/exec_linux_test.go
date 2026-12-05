@@ -99,13 +99,19 @@ func TestExecSignaled(t *testing.T) {
 	}
 }
 
-// TestExecSilentSelfKill is R3-2: a program that kills itself before any
-// output is still signaled, because its comm proves execve committed.
+// TestExecSilentSelfKill is R3-2: a program that kills itself or crashes
+// before any output is still signaled, because its comm proves execve
+// committed.
 func TestExecSilentSelfKill(t *testing.T) {
-	o := run(t, proto.ModeExec, spec{argv: []string{"sh", "-c", "kill -KILL $$"}}, runOpts{})
-	wantStatus(t, o, proto.StatusSignaled)
-	if *o.res.Signal != int(syscall.SIGKILL) {
-		t.Fatalf("result %s", describe(o.res))
+	for _, c := range []struct {
+		name string
+		sig  syscall.Signal
+	}{{"KILL", syscall.SIGKILL}, {"SEGV", syscall.SIGSEGV}} {
+		o := run(t, proto.ModeExec, spec{argv: []string{"sh", "-c", "kill -" + c.name + " $$"}}, runOpts{})
+		wantStatus(t, o, proto.StatusSignaled)
+		if *o.res.Signal != int(c.sig) || o.out.Len() != 0 {
+			t.Fatalf("%s: result %s", c.name, describe(o.res))
+		}
 	}
 }
 

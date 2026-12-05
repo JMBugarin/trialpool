@@ -79,15 +79,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install gVisor
         if: matrix.runtime == 'runsc'
-        run: |
-          curl -fsSL https://gvisor.dev/archive.key | sudo gpg --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg
-          echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main" \
-            | sudo tee /etc/apt/sources.list.d/gvisor.list
-          sudo apt-get update
-          sudo apt-get install -y runsc
-          runsc --version
-          sudo runsc install
-          sudo systemctl restart docker
+        uses: ./.github/actions/install-gvisor
       - name: Unit and integration tests
         run: DOCKER_RUNTIME=${{ matrix.runtime }} dev/launcher-itest.sh
       - name: Race-enabled launcher
@@ -100,3 +92,36 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Format check and static builds
         run: dev/launcher-build.sh
+
+  contract:
+    # Inspect's unchanged sandbox self-check, the shell-free subset and the
+    # core's fencing and cancellation rules, against the real launcher.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        runtime: [runc, runsc]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Install gVisor
+        if: matrix.runtime == 'runsc'
+        uses: ./.github/actions/install-gvisor
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          uv venv
+          uv pip install -e ".[test]"
+      - name: Build the launcher
+        run: OUT_DIR="$RUNNER_TEMP/launcher" dev/launcher-build.sh
+      - name: Contract tests
+        env:
+          TRIALPOOL_CONTRACT: "1"
+          TRIALPOOL_CONTRACT_RUNTIME: ${{ matrix.runtime }}
+        run: |
+          export TRIALPOOL_LAUNCHER_BINARY="$RUNNER_TEMP/launcher/launcher-linux-$(dpkg --print-architecture)"
+          uv run --no-sync pytest tests/contract -rxs
