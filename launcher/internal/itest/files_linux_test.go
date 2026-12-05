@@ -90,9 +90,12 @@ func TestReadFIFODeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer w.Close()
-	o := run(t, proto.ModeRead, spec{path: fifo, limit: ptr(uint64(10)), budgetMS: 1000}, runOpts{})
-	wantStatus(t, o, proto.StatusTimeout)
-	wantVerified(t, o)
+	// Stage 1 itself is a multi-threaded Go process here.
+	eachBuild(t, func(t *testing.T, so serveOpts) {
+		o := run(t, proto.ModeRead, spec{path: fifo, limit: ptr(uint64(10)), budgetMS: 1000}, runOpts{serve: so})
+		wantStatus(t, o, proto.StatusTimeout)
+		wantVerified(t, o)
+	})
 }
 
 func TestWriteOK(t *testing.T) {

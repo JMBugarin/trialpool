@@ -5,13 +5,16 @@
 #   dev/launcher-itest.sh                     # host Docker
 #   DOCKER_CONTEXT=colima dev/launcher-itest.sh
 #   TRIALPOOL_ITEST_RACE=1 dev/launcher-itest.sh   # race-enabled launcher
+#   DOCKER_RUNTIME=runsc dev/launcher-itest.sh       # under gVisor
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 image=${GO_IMAGE:-golang:1.27-bookworm}
 race=${TRIALPOOL_ITEST_RACE:-0}
+runtime=${DOCKER_RUNTIME:+--runtime=$DOCKER_RUNTIME}
 
-exec docker run --rm \
+# shellcheck disable=SC2086 # $runtime is empty or one word
+exec docker run --rm $runtime \
   -v "$root/launcher":/src:ro \
   -v trialpool-gomod:/go/pkg/mod \
   -v trialpool-gocache:/root/.cache/go-build \

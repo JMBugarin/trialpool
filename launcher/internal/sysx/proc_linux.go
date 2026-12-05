@@ -8,7 +8,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"slices"
 	"strconv"
@@ -42,19 +41,23 @@ func (p ProcInfo) Live() bool {
 	return true
 }
 
-// otherThreads reports whether pid's thread group lists a thread besides the
-// leader. A read failure other than the process being gone counts as yes.
+// otherThreads reports whether pid's thread group still counts a thread
+// besides the leader, from the Threads line of /proc/<pid>/status. The count
+// includes threads that are exiting but not yet released, and gVisor reports
+// it even where it hides /proc/<pid>/task of a zombie leader. A read failure
+// other than the process being gone counts as yes.
 func otherThreads(pid int) bool {
-	d, err := os.Open("/proc/" + strconv.Itoa(pid) + "/task")
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
 	if err != nil {
 		return !errors.Is(err, os.ErrNotExist) && !errors.Is(err, unix.ESRCH)
 	}
-	defer d.Close()
-	names, err := d.Readdirnames(2)
-	if err != nil && err != io.EOF {
-		return !errors.Is(err, unix.ESRCH) && !errors.Is(err, os.ErrNotExist)
+	for _, line := range bytes.Split(b, []byte("\n")) {
+		if v, ok := bytes.CutPrefix(line, []byte("Threads:")); ok {
+			n, err := strconv.Atoi(string(bytes.TrimSpace(v)))
+			return err != nil || n > 1
+		}
 	}
-	return len(names) > 1
+	return true
 }
 
 // ReadStat reads /proc/<pid>/stat. A missing process gives an error that

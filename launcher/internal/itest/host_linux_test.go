@@ -29,11 +29,14 @@ import (
 const podUID = "0d1f5a3c-1111-4222-8333-944455556666"
 
 var (
-	bin     string // the built launcher
-	workDir string // scratch space shared by the tests (mode 0755)
-	uidFile string
-	rootEnv []string // serve environment for the root instance
-	rootIns [32]byte
+	bin string // the built launcher
+	// binFallback forces the containment paths for kernels without pidfds
+	// or /proc children files.
+	binFallback string
+	workDir     string // scratch space shared by the tests (mode 0755)
+	uidFile     string
+	rootEnv     []string // serve environment for the root instance
+	rootIns     [32]byte
 )
 
 func TestMain(m *testing.M) {
@@ -46,18 +49,9 @@ func TestMain(m *testing.M) {
 	workDir, err = os.MkdirTemp("", "tp-itest-")
 	must(err)
 	must(os.Chmod(workDir, 0o755))
-	bin = filepath.Join(workDir, "launcher")
-	args := []string{"build", "-o", bin}
-	env := append(os.Environ(), "CGO_ENABLED=0")
-	if os.Getenv("TRIALPOOL_ITEST_RACE") == "1" {
-		args = append(args, "-race")
-		env = append(os.Environ(), "CGO_ENABLED=1")
-	}
-	build := exec.Command("go", append(args, "../../cmd/launcher")...)
-	build.Env = env
-	build.Stdout, build.Stderr = os.Stderr, os.Stderr
-	must(build.Run())
-	must(os.Chmod(bin, 0o555))
+	bin = buildLauncher("launcher", "")
+	binFallback = buildLauncher("launcher-fallback",
+		"-X github.com/JMBugarin/trialpool/launcher/internal/serve.forceFallback=pidfd,children")
 	uidFile = filepath.Join(workDir, "uid")
 	must(os.WriteFile(uidFile, []byte(podUID), 0o444))
 	ensureUsers()
@@ -65,6 +59,31 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	os.RemoveAll(workDir)
 	os.Exit(code)
+}
+
+func buildLauncher(name, ldflags string) string {
+	out := filepath.Join(workDir, name)
+	args := []string{"build", "-o", out}
+	env := append(os.Environ(), "CGO_ENABLED=0")
+	if os.Getenv("TRIALPOOL_ITEST_RACE") == "1" {
+		args = append(args, "-race")
+		env = append(os.Environ(), "CGO_ENABLED=1")
+	}
+	if ldflags != "" {
+		args = append(args, "-ldflags", ldflags)
+	}
+	build := exec.Command("go", append(args, "../../cmd/launcher")...)
+	build.Env = env
+	build.Stdout, build.Stderr = os.Stderr, os.Stderr
+	must(build.Run())
+	must(os.Chmod(out, 0o555))
+	return out
+}
+
+// eachBuild runs f against the normal launcher and the fallback build.
+func eachBuild(t *testing.T, f func(t *testing.T, so serveOpts)) {
+	t.Run("pidfd", func(t *testing.T) { f(t, serveOpts{}) })
+	t.Run("fallback", func(t *testing.T) { f(t, serveOpts{bin: binFallback}) })
 }
 
 func must(err error) {
@@ -153,6 +172,7 @@ type host struct {
 }
 
 type serveOpts struct {
+	bin  string   // launcher to run; default bin
 	env  []string // replaces the root instance environment
 	ins  *[32]byte
 	cred *syscall.Credential
@@ -162,7 +182,11 @@ func startServe(t *testing.T, o serveOpts) *host {
 	t.Helper()
 	h := &host{t: t, notify: make(chan struct{}, 1), exited: make(chan struct{}), ins: rootIns}
 	h.cond = sync.NewCond(&h.mu)
-	h.cmd = exec.Command(bin, "serve")
+	path := bin
+	if o.bin != "" {
+		path = o.bin
+	}
+	h.cmd = exec.Command(path, "serve")
 	h.cmd.Env = rootEnv
 	if o.env != nil {
 		h.cmd.Env = o.env

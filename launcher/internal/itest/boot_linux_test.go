@@ -24,10 +24,17 @@ func bootCmd(t *testing.T, instDir string, argv ...string) *exec.Cmd {
 	return c
 }
 
+// bootRoot holds boot's instance state in the container's root layer: boot
+// refuses state under a mount, and gVisor mounts a tmpfs at /tmp.
+const bootRoot = "/.tp-itest-boot"
+
 // bootDir returns a fresh instance-state path that does not exist yet.
 func bootDir(t *testing.T) string {
 	t.Helper()
-	d, err := os.MkdirTemp(workDir, "boot-")
+	if err := os.MkdirAll(bootRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	d, err := os.MkdirTemp(bootRoot, "boot-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,10 +55,11 @@ func exitCode(err error) int {
 func TestBootNonceAndExit(t *testing.T) {
 	dir := bootDir(t)
 	c := bootCmd(t, dir, "sh", "-c", `pwd; wc -c < "$TRIALPOOL_INSTANCE_DIR/nonce"; exit 7`)
-	c.Env = append(c.Env, "TRIALPOOL_INSTANCE_DIR="+dir)
+	var stderr strings.Builder
+	c.Stderr = &stderr
 	out, err := c.Output()
 	if exitCode(err) != 7 {
-		t.Fatalf("exit %v, output %q", err, out)
+		t.Fatalf("exit %v, output %q, stderr %q", err, out, stderr.String())
 	}
 	if string(out) != workDir+"\n32\n" {
 		t.Fatalf("output %q", out)

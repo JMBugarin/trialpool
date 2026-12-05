@@ -475,6 +475,9 @@ func (s *session) target() (expect stagewire.Creds, cred *syscall.Credential, ho
 // startStage1 resolves the identity, creates the pipes and starts stage 1.
 // It returns a RESULT when the session must end.
 func (s *session) startStage1() *proto.Result {
+	if forceFallback != "" {
+		s.diag.printf("launcher: test build: containment fallbacks forced (%s)", forceFallback)
+	}
 	expect, cred, home, unsupported, err := s.target()
 	if unsupported {
 		return errorResult(s, proto.KindUserNotSupported, proto.EffectsNone)

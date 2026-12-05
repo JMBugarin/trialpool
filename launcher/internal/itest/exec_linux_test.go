@@ -184,17 +184,22 @@ func TestExecEnv(t *testing.T) {
 // TestExecTimeout escapes the process group twice and checks that cleanup
 // still finds and kills everything.
 func TestExecTimeout(t *testing.T) {
-	marker := "tp-timeout-" + strconv.FormatInt(time.Now().UnixNano(), 36)
-	script := `setsid bash -c 'exec -a ` + marker + ` sleep 1000' & (bash -c 'exec -a ` + marker + ` sleep 1000' &) ; echo up; exec -a ` + marker + ` sleep 1000`
-	o := run(t, proto.ModeExec, spec{argv: []string{"bash", "-c", script}, timeoutMS: 1500}, runOpts{})
-	wantStatus(t, o, proto.StatusTimeout)
-	wantVerified(t, o)
-	if o.res.Effects != proto.EffectsPossible || o.out.String() != "up\n" {
-		t.Fatalf("result %s stdout %q", describe(o.res), o.out.String())
-	}
-	if n := liveWithMarker(marker); n != 0 {
-		t.Fatalf("%d processes survived", n)
-	}
+	eachBuild(t, func(t *testing.T, so serveOpts) {
+		marker := "tp-timeout-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+		// A setsid'd grandchild, a double-forked orphan, and a nested chain
+		// whose middle process exits early.
+		script := `setsid bash -c 'exec -a ` + marker + ` sleep 1000' & (bash -c 'exec -a ` + marker + ` sleep 1000' &) ;` +
+			` bash -c '(setsid bash -c "exec -a ` + marker + ` sleep 1000" &) ; exec -a ` + marker + ` sleep 1000' & echo up; exec -a ` + marker + ` sleep 1000`
+		o := run(t, proto.ModeExec, spec{argv: []string{"bash", "-c", script}, timeoutMS: 1500}, runOpts{serve: so})
+		wantStatus(t, o, proto.StatusTimeout)
+		wantVerified(t, o)
+		if o.res.Effects != proto.EffectsPossible || o.out.String() != "up\n" {
+			t.Fatalf("result %s stdout %q", describe(o.res), o.out.String())
+		}
+		if n := liveWithMarker(marker); n != 0 {
+			t.Fatalf("%d processes survived", n)
+		}
+	})
 }
 
 // TestExecTimeoutIgnoresTerm needs the KILL phase.
@@ -207,13 +212,30 @@ func TestExecTimeoutIgnoresTerm(t *testing.T) {
 	}
 }
 
+// TestFallbackBuildIsForced guards the -X symbol path: the linker ignores
+// an unknown one silently.
+func TestFallbackBuildIsForced(t *testing.T) {
+	o := run(t, proto.ModeExec, spec{argv: []string{"true"}}, runOpts{serve: serveOpts{bin: binFallback}})
+	wantExit(t, o, 0)
+	if !strings.Contains(o.stderr, "containment fallbacks forced (pidfd,children)") {
+		t.Fatalf("fallback build is not forced; stderr %q", o.stderr)
+	}
+	o = run(t, proto.ModeExec, spec{argv: []string{"true"}}, runOpts{})
+	if strings.Contains(o.stderr, "fallbacks forced") {
+		t.Fatal("release build reports forced fallbacks")
+	}
+}
+
 func TestExecCancel(t *testing.T) {
-	o := run(t, proto.ModeExec, spec{argv: []string{"sleep", "1000"}}, runOpts{
-		noEnd:  true,
-		during: func(h *host, _ uint32) { h.send(proto.FrameCancel, nil) },
+	eachBuild(t, func(t *testing.T, so serveOpts) {
+		o := run(t, proto.ModeExec, spec{argv: []string{"sleep", "1000"}}, runOpts{
+			serve:  so,
+			noEnd:  true,
+			during: func(h *host, _ uint32) { h.send(proto.FrameCancel, nil) },
+		})
+		wantStatus(t, o, proto.StatusCancelled)
+		wantVerified(t, o)
 	})
-	wantStatus(t, o, proto.StatusCancelled)
-	wantVerified(t, o)
 }
 
 func TestExecHostEOF(t *testing.T) {
@@ -299,17 +321,19 @@ func zombieLeader(t *testing.T, name string) string {
 // TestExecZombieLeaderEscapes: a process whose leader thread is a zombie
 // still runs, and containment must find and kill it even outside the group.
 func TestExecZombieLeaderEscapes(t *testing.T) {
-	name := "tp-zl-" + strconv.FormatInt(time.Now().UnixNano(), 36)
-	zl := zombieLeader(t, name)
-	o := run(t, proto.ModeExec, spec{argv: []string{"bash", "-c", "setsid " + zl + "; sleep 1000"}, timeoutMS: 1500}, runOpts{})
-	wantStatus(t, o, proto.StatusTimeout)
-	wantVerified(t, o)
-	if o.out.String() != "ready\n" {
-		t.Fatalf("stdout %q", o.out.String())
-	}
-	if n := liveWithMarker(name); n != 0 {
-		t.Fatalf("%d zombie-leader processes survived", n)
-	}
+	eachBuild(t, func(t *testing.T, so serveOpts) {
+		name := "tp-zl-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+		zl := zombieLeader(t, name)
+		o := run(t, proto.ModeExec, spec{argv: []string{"bash", "-c", "setsid " + zl + "; sleep 1000"}, timeoutMS: 1500}, runOpts{serve: so})
+		wantStatus(t, o, proto.StatusTimeout)
+		wantVerified(t, o)
+		if o.out.String() != "ready\n" {
+			t.Fatalf("stdout %q", o.out.String())
+		}
+		if n := liveWithMarker(name); n != 0 {
+			t.Fatalf("%d zombie-leader processes survived", n)
+		}
+	})
 }
 
 func idOutput(t *testing.T, o *outcome) (uid int, groups []int, nnp string) {

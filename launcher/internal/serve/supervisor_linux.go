@@ -28,6 +28,11 @@ const (
 	scanPause = 20 * time.Millisecond
 )
 
+// forceFallback is empty in release builds. The integration tests link a
+// second launcher with -X .../serve.forceFallback=pidfd,children to run the
+// paths for kernels without pidfds or /proc children files.
+var forceFallback string
+
 // exitInfo describes how stage 1, or the program it became, exited.
 type exitInfo struct {
 	signaled bool
@@ -102,10 +107,10 @@ func (s *supervisor) fail(format string, args ...any) {
 func spawn(exe string, attr *syscall.ProcAttr) (*supervisor, error) {
 	s := &supervisor{
 		self:  os.Getpid(),
-		pidfd: sysx.PidfdSupported(),
+		pidfd: sysx.PidfdSupported() && !strings.Contains(forceFallback, "pidfd"),
 		procChildren: func() bool {
 			_, err := os.Stat("/proc/self/task/" + strconv.Itoa(os.Getpid()) + "/children")
-			return err == nil
+			return err == nil && !strings.Contains(forceFallback, "children")
 		}(),
 		exited: make(chan exitInfo, 1),
 		cmds:   make(chan func()),
@@ -355,8 +360,11 @@ func (s *supervisor) containLocked() outcome {
 	termed := map[key]bool{}
 	s.signalGroup(unix.SIGTERM)
 	deadline := time.Now().Add(termGrace)
+	var lastLive []sysx.ProcInfo
+	var lastErr error
 	for {
 		live, err := s.liveDescendants()
+		lastLive, lastErr = live, err
 		if err == nil && len(live) == 0 {
 			break
 		}
@@ -425,9 +433,28 @@ func (s *supervisor) containLocked() outcome {
 	n := len(live)
 	out := outcome{verified: echild && n == 0 && !s.failure && s.reaped, survivors: &n}
 	if !out.verified {
-		out.why = fmt.Sprintf("echild=%v live=%d reaped=%v failure=%q", echild, n, s.reaped, s.failureWhy)
+		out.why = fmt.Sprintf("echild=%v live=%d reaped=%v failure=%q; after TERM: %s",
+			echild, n, s.reaped, s.failureWhy, describeLive(lastLive, lastErr))
 	}
 	return out
+}
+
+// describeLive summarizes a scan for diagnostics: at most eight processes,
+// with PID, state and task name only.
+func describeLive(live []sysx.ProcInfo, err error) string {
+	if err != nil {
+		return "scan error: " + err.Error()
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d live", len(live))
+	for i, p := range live {
+		if i == 8 {
+			b.WriteString(" ...")
+			break
+		}
+		fmt.Fprintf(&b, " [%d %c %q]", p.PID, p.State, p.Comm)
+	}
+	return b.String()
 }
 
 // verifyQuiet checks, without signalling, that stage 1 is gone and nothing
