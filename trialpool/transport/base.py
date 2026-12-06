@@ -21,12 +21,35 @@ class TransportStartError(Exception):
     credentials after the transport's own refresh, or ``binding`` when the
     target no longer accepts sessions. ``retryable`` is false when a fresh
     attempt cannot help; the core then reports the failure without
-    retrying (DESIGN.md, section 13).
+    retrying (DESIGN.md, section 13). ``fence`` marks a target that is
+    definitely not the bound one.
     """
 
-    def __init__(self, message: str, *, kind: str = "connect", retryable: bool = True) -> None:
+    def __init__(
+        self, message: str, *, kind: str = "connect", retryable: bool = True, fence: bool = False
+    ) -> None:
         super().__init__(message)
         self.kind = kind
+        self.retryable = retryable
+        #: The target is definitely not the bound one: the core fences the
+        #: environment, which retires it (DESIGN.md, 12.6).
+        self.fence = fence
+
+
+class BindingError(Exception):
+    """The bound target no longer matches, or could not be checked (DESIGN.md, 12.6).
+
+    ``fence`` is true for a definite mismatch: the environment must not run
+    anything more and is retired. Otherwise the check could not complete,
+    and ``retryable`` says whether trying again may help.
+    """
+
+    def __init__(
+        self, message: str, *, kind: str = "binding", fence: bool = True, retryable: bool = False
+    ) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.fence = fence
         self.retryable = retryable
 
 

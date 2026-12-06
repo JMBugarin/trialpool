@@ -96,12 +96,13 @@ class ApiUnavailable(Exception):
 
     ``sent`` is false only when the request certainly did not reach the
     server: credentials could not be loaded, or no connection was made.
+    ``permanent`` is true when repeating cannot help: the proxy refused the
+    tunnel with a final status, or the server's certificate is not trusted.
     """
 
     def __init__(self, message: str, *, sent: bool, permanent: bool = False) -> None:
         super().__init__(message)
         self.sent = sent
-        #: A proxy refused the tunnel in a way repeating cannot change.
         self.permanent = permanent
 
 
@@ -160,6 +161,12 @@ class KubeApi:
                     f"{method} {url_path}: the proxy refused the tunnel with HTTP {exc.status}",
                     sent=False,
                     permanent=not (exc.status in (408, 429) or exc.status >= 500),
+                ) from exc
+            except aiohttp.ClientConnectorCertificateError as exc:
+                raise ApiUnavailable(
+                    f"{method} {url_path}: the API server's certificate is not trusted: {exc}",
+                    sent=False,
+                    permanent=True,
                 ) from exc
             except aiohttp.ClientConnectorError as exc:
                 raise ApiUnavailable(

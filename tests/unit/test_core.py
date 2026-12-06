@@ -29,7 +29,13 @@ from trialpool import core as core_mod
 from trialpool import protocol as p
 from trialpool.core import CoreSettings, SandboxCore
 from trialpool.errors import ConfigurationError, TransportError
-from trialpool.transport.base import LauncherProcess, Transport, TransportStartError
+from trialpool.transport.base import (
+    BindingError,
+    LauncherProcess,
+    Transport,
+    TransportStartError,
+)
+from trialpool.transport.bound import BoundTransport
 
 INSTANCE = bytes(range(32))
 OTHER = bytes(range(1, 33))
@@ -1463,6 +1469,96 @@ async def test_binding_check_mismatch_fences(tg: Spawner, fast: None) -> None:
         await c.exec(["x"])
     assert again.value.kind == "instance_mismatch"
     assert len(transport.sides) == 1
+
+
+@pytest.mark.parametrize(
+    ("error", "fenced", "sessions"),
+    [
+        (BindingError("the pod was replaced"), True, 1),
+        (BindingError("API unavailable", kind="connect", fence=False, retryable=True), False, 3),
+        (BindingError("forbidden", kind="authorization", fence=False), False, 1),
+    ],
+    ids=["mismatch", "retryable", "final"],
+)
+async def test_binding_errors_before_header_fence_only_on_a_mismatch(
+    tg: Spawner, fast: None, error: BindingError, fenced: bool, sessions: int
+) -> None:
+    async def check() -> None:
+        raise error
+
+    transport = FakeTransport(tg, cancel_before_header())
+    c = make_core(transport, before_header=check)
+    with pytest.raises(TransportError) as info:
+        await c.exec(["x"])
+    assert info.value.kind == error.kind
+    assert info.value.retryable is (error.retryable and not error.fence)
+    assert (c.fenced is not None) is fenced
+    assert len(transport.sides) == sessions
+    if fenced:
+        assert c.fences[0][0] == "binding"  # type: ignore[attr-defined]
+
+
+class Inner(Transport):
+    """Counts starts; the bound transport must not reach it after a failed check."""
+
+    def __init__(self) -> None:
+        self.starts = 0
+
+    async def start(self) -> LauncherProcess:
+        self.starts += 1
+        raise TransportStartError("inner transport reached", kind="connect", retryable=False)
+
+
+@pytest.mark.parametrize(
+    ("error", "kind", "retryable", "fenced"),
+    [
+        (BindingError("the claim was deleted or replaced"), "binding", False, True),
+        (
+            BindingError("no answer", kind="connect", fence=False, retryable=True),
+            "connect",
+            True,
+            False,
+        ),
+    ],
+    ids=["mismatch", "unverified"],
+)
+async def test_bound_transport_checks_before_it_opens(
+    tg: Spawner, fast: None, error: BindingError, kind: str, retryable: bool, fenced: bool
+) -> None:
+    calls = 0
+
+    async def verify() -> None:
+        nonlocal calls
+        calls += 1
+        raise error
+
+    inner = Inner()
+    bound = BoundTransport(inner, verify)
+    assert bound.max_fragment == inner.max_fragment
+    with pytest.raises(TransportStartError) as start:
+        await bound.start()
+    assert (start.value.kind, start.value.retryable, start.value.fence) == (kind, retryable, fenced)
+    c = make_core(bound)
+    with pytest.raises(TransportError) as info:
+        await c.exec(["x"])
+    assert info.value.kind == kind
+    assert inner.starts == 0
+    assert (c.fenced is not None) is fenced
+    # Fenced: no further attempt. Unverified: the core's retries ran the check again.
+    assert calls == (2 if fenced else 4)
+
+
+async def test_bound_transport_opens_after_a_passing_check(tg: Spawner, fast: None) -> None:
+    order: list[str] = []
+
+    async def verify() -> None:
+        order.append("verify")
+
+    inner = Inner()
+    with pytest.raises(TransportError):
+        await make_core(BoundTransport(inner, verify)).exec(["x"])
+    assert inner.starts == 1
+    assert order == ["verify"]
 
 
 @pytest.mark.parametrize(

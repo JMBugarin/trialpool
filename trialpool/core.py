@@ -33,7 +33,12 @@ from inspect_ai.util import (
 from trialpool import protocol as p
 from trialpool._linux_errno import linux_strerror, os_error
 from trialpool.errors import ConfigurationError, Phase, TransportError
-from trialpool.transport.base import LauncherProcess, Transport, TransportStartError
+from trialpool.transport.base import (
+    BindingError,
+    LauncherProcess,
+    Transport,
+    TransportStartError,
+)
 
 log = logging.getLogger(__name__)
 
@@ -421,9 +426,11 @@ class _Session:
             raise
         except TransportStartError as exc:
             # The transport classified a definite non-start (section 13).
-            self.abort = _HostAbort(
-                f"starting the launcher failed: {exc}", exc.kind, transient=exc.retryable
-            )
+            reason = f"starting the launcher failed: {exc}"
+            if exc.fence:
+                # The target is not the bound one: nothing reached it (12.6).
+                await self.core.fence(reason, exc.kind, origin=self)
+            self.abort = _HostAbort(reason, exc.kind, transient=exc.retryable and not exc.fence)
             return
         except Exception as exc:
             reason = (
@@ -535,6 +542,12 @@ class _Session:
             raise _HostAbort(
                 "binding check before HEADER timed out", "binding", transient=True, timeout=True
             ) from None
+        except BindingError as exc:
+            reason = f"binding check before HEADER failed: {exc}"
+            if exc.fence:
+                # A changed binding fences before any effect (12.6).
+                await self.core.fence(reason, exc.kind, origin=self)
+            raise _HostAbort(reason, exc.kind, transient=exc.retryable and not exc.fence) from exc
         except TransportError as exc:
             reason = f"binding check before HEADER failed: {exc}"
             if exc.kind == "instance_mismatch":

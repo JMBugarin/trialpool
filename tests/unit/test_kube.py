@@ -801,3 +801,17 @@ async def test_an_unanswered_request_is_not_sent_again(open_access: Open, method
         await raw.wait_closed()
     assert info.value.sent is True
     assert len(requests) == 1
+
+
+async def test_an_untrusted_api_server_certificate_is_permanent(
+    api: Api, open_access: Open
+) -> None:
+    api.accept.add(("Bearer t", None))
+    # A trust anchor that did not sign the server's certificate.
+    access = await open_access(
+        api.url, {"token": "t"}, {"certificate-authority": str(TLS / "client-b.pem")}
+    )
+    with pytest.raises(ApiUnavailable, match="not trusted") as info:
+        await get(access)
+    assert (info.value.sent, info.value.permanent) == (False, True)
+    assert api.seen == []

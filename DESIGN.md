@@ -1517,7 +1517,7 @@ attempt/claims; it never resumes the old command. Respect
 | Condition | Trialpool action and public outcome |
 | --- | --- |
 | Claim POST 429, ambiguous 5xx/reset | Reconcile and retry as in 12.3 with up to five backoff attempts under the holder deadline. Exhaustion is claim-phase `InfraError` |
-| Claim POST definite 400, 403 or 422; missing template; InvalidMetadata | `ConfigurationError`, roll back owned claims |
+| Claim POST definite 400, 403 or 422; missing template; InvalidMetadata; an API request that cannot succeed when repeated (a final proxy refusal, an untrusted server certificate) while the holder Lease, the warm pool or a claim is written or read | `ConfigurationError` without repeating the request, roll back owned claims |
 | Bind timeout, router readiness failure, strict pool miss | Bind-phase `InfraError` or `PoolMissError`, roll back |
 | Invalid configured user or launcher setup | `SandboxUserUnsupportedError` or probe-phase infrastructure/configuration error as appropriate, roll back |
 | Definite pre-dispatch transient failure, or proof that no full valid HEADER could reach the launcher | Retry up to twice, after 0.5 s and 1 s, using a fresh, verified session within the original deadline: a retry needs the remaining lifetime to admit the operation after its delay, and that is checked again before the transport opens, as it is after waiting for a concurrency slot. Applies to all modes. `timeout_retry=False` suppresses retries of connect and response timeouts |
