@@ -181,6 +181,7 @@ class _Session:
         self._stderr_scope = anyio.CancelScope(shield=True)
         self._decoder = p.FrameDecoder()
         # What the launcher has sent.
+        self.hello_received = False
         self.hello: bytes | None = None
         self.ready = False
         self.started = False
@@ -191,7 +192,6 @@ class _Session:
         self.violation: str | None = None
         self.integrity: str | None = None
         self.exit_status: int | None = None
-        self.ack_lost = False
         # What the host has sent.
         self.bind_sent = False
         self.header: Literal["none", "partial", "attempted"] = "none"
@@ -223,21 +223,19 @@ class _Session:
         self._changed.set()
         self._changed = anyio.Event()
 
-    def _broken(self) -> _HostAbort | None:
-        dispatched = self.header == "attempted"
+    def _check_stream(self) -> None:
         if self.violation is not None:
-            return _HostAbort(f"launcher broke the protocol: {self.violation}", "protocol")
+            raise _HostAbort(f"launcher broke the protocol: {self.violation}", "protocol")
         if self.integrity is not None:
-            return _HostAbort(f"launcher integrity failure: {self.integrity}", "integrity")
-        if self.dead is not None:
-            return _HostAbort(self.dead, "session_lost", transient=not dispatched)
-        return None
+            raise _HostAbort(f"launcher integrity failure: {self.integrity}", "integrity")
+        if self.dead is not None and not self._done():
+            raise _HostAbort(self.dead, "session_lost", transient=self.header != "attempted")
 
     async def _wait_until(self, ready: Callable[[], bool], deadline: float, what: str) -> None:
-        while not ready():
-            broken = self._broken()
-            if broken is not None:
-                raise broken
+        while True:
+            self._check_stream()
+            if ready():
+                return
             event = self._changed
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -331,9 +329,10 @@ class _Session:
         mode = self.op.mode
         t, payload = frame.type, frame.payload
         if t == p.HELLO:
-            if self.hello is not None:
+            if self.hello_received:
                 self._violate("a second HELLO")
                 return
+            self.hello_received = True
             try:
                 self.hello = p.parse_hello(payload)
             except p.ProtocolError as exc:
@@ -348,7 +347,8 @@ class _Session:
         elif t == p.READY:
             if self.ready or not self.bind_sent:
                 self._violate("unexpected READY")
-            self.ready = True
+            else:
+                self.ready = True
         elif t == p.STARTED:
             if self.started or self.header != "attempted" or mode is p.Mode.PROBE:
                 self._violate("unexpected STARTED")
@@ -357,7 +357,8 @@ class _Session:
                     p.parse_u32(payload, "STARTED")
                 except p.ProtocolError as exc:
                     self._violate(str(exc))
-                self.started = True
+                else:
+                    self.started = True
         elif t == p.CREDIT:
             try:
                 grant = p.parse_u32(payload, "CREDIT")
@@ -493,17 +494,15 @@ class _Session:
                 "lifetime_exceeded",
             )
         header = p.encode_frame(p.HEADER, op.header(core.workdir, budget_ms))
-        size = core.transport.max_fragment
+        size = core._fragment_size
         pieces = [header[i : i + size] for i in range(0, len(header), size)]
         for i, piece in enumerate(pieces):
             # Each fragment write is shielded, so cancellation lands here,
-            # between fragments (7.7).
+            # between fragments (5.5).
             await anyio.lowlevel.checkpoint()
+            self._check_stream()
             if self._done():
                 break
-            broken = self._broken()
-            if broken is not None:
-                raise broken
             if i == len(pieces) - 1:
                 self.header = "attempted"
                 # The launcher answers within the command timeout, if any, or
@@ -545,12 +544,16 @@ class _Session:
 
     async def _send_input(self) -> None:
         data = self.op.data
+        data_size = self.core._fragment_size - p.FRAME_HEAD_LEN
         offset = 0
         await self._wait_until(
             lambda: self.started or self.result is not None, self.deadline, "STARTED"
         )
         while self.result is None:
             await anyio.lowlevel.checkpoint()
+            self._check_stream()
+            if self._done():
+                return
             # Input never extends the host deadline (5.6).
             self._check_deadline()
             if offset == len(data):
@@ -561,13 +564,15 @@ class _Session:
             if self._done():
                 return
             self._check_deadline()
-            n = min(self.credit, DATA_CHUNK, len(data) - offset)
+            n = min(self.credit, data_size, len(data) - offset)
             self.credit -= n
             await self._send_control(p.DATA, data[offset : offset + n])
             offset += n
 
     async def _cancel_and_drain(self) -> None:
         """Stop the operation and wait for its RESULT within the reserve."""
+        if not self.hello_received:
+            return
         with anyio.move_on_after(RESERVE_S):
             if self.result is None and self.dead is None and self.write_broken is None:
                 try:
@@ -598,20 +603,23 @@ class _Session:
             while not (self.eof or self.dead or self.integrity):
                 event = self._changed
                 await event.wait()
-            if self.integrity is None and self.eof:
+            if self.integrity is None:
+                if self.dead is not None:
+                    log.warning(
+                        "launcher RESULT arrived but stdout was not acknowledged: %s", self.dead
+                    )
                 try:
                     self.exit_status = await self._proc.wait()
                 except Exception as exc:
-                    # The RESULT stays definitive; only its acknowledgement
-                    # is lost (5.5).
-                    self.ack_lost = True
                     log.warning(
                         "launcher RESULT arrived but its exit status could not be read: %s: %s",
                         type(exc).__name__,
                         exc,
                     )
+                else:
+                    if self.exit_status is None and self.dead is None:
+                        log.warning("launcher RESULT arrived but its exit status was unavailable")
         if scope.cancelled_caught:
-            self.ack_lost = True
             log.warning(
                 "launcher RESULT arrived but the end of the session was not acknowledged in time"
             )
@@ -698,7 +706,8 @@ class _Session:
             return _Verdict(
                 "the launcher rejected the bound instance", "instance_mismatch", fence=True
             )
-        if self.abort is not None:
+        # A consistent operation RESULT resolves an ambiguous request write.
+        if self.abort is not None and (self.abort.kind != "write_failed" or not dispatched):
             if self.abort.kind == "instance_mismatch":
                 return _Verdict(self.abort.reason, "instance_mismatch", fence=True)
             retry = self.abort.transient and r.effects == "none"
@@ -748,6 +757,12 @@ class SandboxCore:
     ) -> None:
         if not settings.workdir.startswith("/"):
             raise ValueError("workdir must be absolute")
+        self._fragment_size = min(transport.max_fragment, DATA_CHUNK + p.FRAME_HEAD_LEN)
+        min_fragment = p.MAX_BIND + p.FRAME_HEAD_LEN
+        if self._fragment_size < min_fragment:
+            raise ConfigurationError(
+                f"transport max_fragment must be at least {min_fragment} bytes for BIND"
+            )
         self.transport = transport
         self.settings = settings
         self.workdir = fs_bytes(settings.workdir, "workdir")
@@ -764,7 +779,7 @@ class SandboxCore:
 
     def budget_ms(self, op: _Op) -> int:
         """BUDGET_MS for an operation dispatched now (5.6)."""
-        fragments = max(1, math.ceil((op.header_len + 64) / self.transport.max_fragment))
+        fragments = max(1, math.ceil((op.header_len + 64) / self._fragment_size))
         budget_s = self.lifetime_deadline - time.monotonic() - RESERVE_S - FRAGMENT_S * fragments
         if op.file_bytes is not None:
             budget_s = min(budget_s, self.settings.file_timeout_s + math.ceil(op.file_bytes / _MiB))

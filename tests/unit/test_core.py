@@ -33,6 +33,7 @@ from trialpool.transport.base import LauncherProcess, Transport, TransportStartE
 INSTANCE = bytes(range(32))
 OTHER = bytes(range(1, 33))
 VERIFIED = {"verified": True, "survivors": 0}
+BIND_FRAGMENT = p.MAX_BIND + p.FRAME_HEAD_LEN
 
 
 class HostEOF(Exception):
@@ -395,6 +396,37 @@ async def test_large_input_respects_the_credit_window(tg: Spawner) -> None:
     assert r.success
 
 
+@pytest.mark.parametrize("max_fragment", [BIND_FRAGMENT, 2 * core_mod.DATA_CHUNK])
+async def test_exec_writes_respect_fragment_limits(
+    tg: Spawner, fast: None, max_fragment: int
+) -> None:
+    fragment_size = min(max_fragment, core_mod.DATA_CHUNK + p.FRAME_HEAD_LEN)
+    data_size = fragment_size - p.FRAME_HEAD_LEN
+    payload = b"x" * (2 * data_size + 1)
+
+    async def check_size(fragment: bytes) -> None:
+        assert len(fragment) <= fragment_size
+
+    transport = FakeTransport(tg, exec_script(want_input=payload), on_send=check_size)
+    transport.max_fragment = max_fragment
+    result = await make_core(transport).exec(
+        ["cat", "a" * fragment_size], input=payload, user="u" * p.MAX_USER
+    )
+
+    assert result.success
+    frames = transport.sides[0].frames
+    assert len(frames[0][1]) == p.MAX_BIND
+    assert [len(data) for kind, data in frames if kind == p.DATA] == [data_size, data_size, 1]
+
+
+def test_transport_fragment_must_fit_bind(tg: Spawner) -> None:
+    transport = FakeTransport(tg, REFUSE)
+    transport.max_fragment = BIND_FRAGMENT - 1
+    with pytest.raises(ConfigurationError, match="max_fragment"):
+        make_core(transport)
+    assert transport.sessions == 0
+
+
 async def test_output_keeps_the_last_bytes(tg: Spawner) -> None:
     async def script(side: Launcher) -> None:
         await side.hello()
@@ -724,6 +756,68 @@ async def test_started_before_header_is_a_violation(tg: Spawner, fast: None) -> 
     assert c.fenced is not None
 
 
+async def test_zero_started_pid_stops_input(tg: Spawner, fast: None) -> None:
+    async def script(side: Launcher) -> None:
+        await side.hello()
+        await side.bind()
+        await side.expect(p.HEADER)
+        await side.raw(struct.pack(">BII", p.STARTED, 4, 0) + struct.pack(">BII", p.CREDIT, 4, 100))
+        await side.expect(p.CANCEL)
+        await side.result(doc("exec", "cancelled", cleanup=VERIFIED))
+
+    transport = FakeTransport(tg, script)
+    c = make_core(transport)
+    with pytest.raises(TransportError, match="STARTED is zero") as info:
+        await c.exec(["cat"], input=b"data")
+    assert info.value.kind == "protocol"
+    assert c.fenced is not None
+    assert [kind for kind, _ in transport.sides[0].frames] == [p.BIND, p.HEADER, p.CANCEL]
+
+
+async def test_protocol_violation_during_data_stops_end(
+    tg: Spawner, fast: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_sent = anyio.Event()
+    fault_received = anyio.Event()
+    credit_overflow = struct.pack(">BII", p.CREDIT, 4, p.INITIAL_CREDIT)
+    real_send = FakeProcess.send
+    real_receive = FakeProcess.receive
+
+    async def send(self: FakeProcess, fragment: bytes) -> None:
+        await real_send(self, fragment)
+        if fragment[0] == p.DATA:
+            data_sent.set()
+            await fault_received.wait()
+
+    async def receive(self: FakeProcess) -> bytes:
+        chunk = await real_receive(self)
+        if chunk == credit_overflow:
+            # The reader handles this chunk before the writer can resume.
+            fault_received.set()
+        return chunk
+
+    async def script(side: Launcher) -> None:
+        await side.hello()
+        await side.bind()
+        await side.expect(p.HEADER)
+        await side.start_io(credit=p.INITIAL_CREDIT - 1)
+        await data_sent.wait()
+        await side.raw(credit_overflow)
+        assert await side.expect(p.DATA) == b"data"
+        await side.expect(p.CANCEL)
+        await side.result(doc("exec", "cancelled", cleanup=VERIFIED))
+
+    monkeypatch.setattr(FakeProcess, "send", send)
+    monkeypatch.setattr(FakeProcess, "receive", receive)
+    transport = FakeTransport(tg, script)
+    c = make_core(transport)
+    with pytest.raises(TransportError, match="CREDIT beyond the window") as info:
+        await c.exec(["cat"], input=b"data")
+    assert info.value.kind == "protocol"
+    assert c.fenced is not None
+    assert [kind for kind, _ in transport.sides[0].frames] == [p.BIND, p.HEADER, p.DATA, p.CANCEL]
+
+
 async def test_read_beyond_limit_cancels_then_fences(tg: Spawner, fast: None) -> None:
     from inspect_ai.util._sandbox.limits import override_max_read_file_size
 
@@ -859,14 +953,15 @@ async def test_cancellation_without_result_fences(tg: Spawner, fast: None) -> No
     assert c.fences[0][0] == "session_lost"  # type: ignore[attr-defined]
 
 
-async def test_cancellation_inside_a_header_closes_input(
-    tg: Spawner, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_cancellation_inside_a_header_closes_input(tg: Spawner) -> None:
     seen: list[str] = []
+    writing = anyio.Event()
+    release = anyio.Event()
 
     async def slow(data: bytes) -> None:
-        if data[:1] != bytes([p.BIND]) and len(data) == 64:
-            await anyio.sleep(0.05)
+        if data[0] == p.HEADER:
+            writing.set()
+            await release.wait()
 
     async def script(side: Launcher) -> None:
         await side.hello()
@@ -879,11 +974,13 @@ async def test_cancellation_inside_a_header_closes_input(
         await side.result(doc("exec", "error", effects="none", error=err("badheader")))
 
     transport = FakeTransport(tg, script, on_send=slow)
-    transport.max_fragment = 64
+    transport.max_fragment = BIND_FRAGMENT
     c = make_core(transport)
-    with anyio.move_on_after(0.2) as scope:
-        await c.exec(["x" * 4000])
-    assert scope.cancelled_caught
+    async with anyio.create_task_group() as group:
+        group.start_soon(lambda: c.exec(["x" * (2 * BIND_FRAGMENT)]))
+        await writing.wait()
+        group.cancel_scope.cancel()
+        release.set()
     assert seen == ["partial"]
     assert all(t != p.CANCEL for t, _ in transport.sides[0].frames)
     assert c.fenced is None
@@ -1088,10 +1185,10 @@ async def test_header_write_failures(tg: Spawner, fast: None, which: str, dispat
         await anyio.sleep_forever()
 
     transport = FakeTransport(tg, script, on_send=FailWrite(which))
-    transport.max_fragment = 64
+    transport.max_fragment = BIND_FRAGMENT
     c = make_core(transport)
     with pytest.raises(TransportError, match="BrokenPipeError") as info:
-        await c.exec(["x" * 300])
+        await c.exec(["x" * (4 * BIND_FRAGMENT)])
     if dispatched:
         # The final fragment may have arrived before the error surfaced.
         assert info.value.kind == "session_lost"
@@ -1124,6 +1221,46 @@ async def test_write_failure_after_dispatch_fences(tg: Spawner, fast: None) -> N
     assert len(transport.sides) == 1
 
 
+@pytest.mark.parametrize("trailing", ["clean", "bytes", "nonzero"])
+async def test_result_during_failed_data_write(tg: Spawner, fast: None, trailing: str) -> None:
+    writing = anyio.Event()
+    finished = anyio.Event()
+
+    async def fail_data(fragment: bytes) -> None:
+        if fragment[0] == p.DATA:
+            writing.set()
+            await finished.wait()
+            raise BrokenPipeError("launcher stdin closed")
+
+    async def script(side: Launcher) -> None:
+        await side.hello()
+        await side.bind()
+        await side.expect(p.HEADER)
+        await side.start_io()
+        await writing.wait()
+        await side.send(p.OUT, b"done")
+        await side.send(
+            p.RESULT, json.dumps(doc("exec", "exited", exit_code=3, cleanup=VERIFIED)).encode()
+        )
+        if trailing == "bytes":
+            await side.raw(b"\x12\x00")
+        await side.finish(status=int(trailing == "nonzero"))
+        finished.set()
+
+    transport = FakeTransport(tg, script, on_send=fail_data)
+    c = make_core(transport)
+    if trailing == "clean":
+        result = await c.exec(["x"], input=b"data")
+        assert (result.returncode, result.stdout) == (3, "done")
+        assert c.fenced is None
+    else:
+        with pytest.raises(TransportError) as info:
+            await c.exec(["x"], input=b"data")
+        assert info.value.kind == "integrity"
+        assert c.fenced is not None
+    assert transport.sessions == 1
+
+
 async def test_lost_acknowledgement_is_only_logged(
     tg: Spawner, fast: None, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1153,13 +1290,20 @@ async def test_timeout_retry_controls_response_timeouts(
     async def silent(side: Launcher) -> None:
         await anyio.sleep_forever()
 
-    transport = FakeTransport(tg, silent)
+    writes: list[bytes] = []
+
+    async def record_write(frame: bytes) -> None:
+        writes.append(frame)
+
+    transport = FakeTransport(tg, silent, on_send=record_write)
     c = make_core(transport, connect_timeout=0.1)
     with pytest.raises(TransportError) as info:
         await c.exec(["x"], timeout_retry=timeout_retry)
     assert info.value.kind == "no_response"
     assert c.fenced is None
     assert len(transport.sides) == (3 if timeout_retry else 1)
+    assert writes == []
+    assert all(proc.aborted for proc in transport.processes)
 
 
 @pytest.mark.parametrize("kind", ["internal", "deadline"])
@@ -1197,7 +1341,7 @@ async def test_launcher_failures_with_possible_effects_are_not_retried(
 
 def test_budget_accounts_for_fragments_and_file_size() -> None:
     class Sized(Transport):
-        max_fragment = 1000
+        max_fragment = BIND_FRAGMENT
 
         async def start(self) -> LauncherProcess:
             raise AssertionError
@@ -1209,10 +1353,10 @@ def test_budget_accounts_for_fragments_and_file_size() -> None:
         limiter=anyio.Semaphore(1),
     )
     op = core_mod._Op(mode=p.Mode.EXEC, user=None, user_bytes=None, argv=[b"x"])
-    op.header_len = 936  # 936 + 64 is one fragment
+    op.header_len = BIND_FRAGMENT - 64
     one = c.budget_ms(op)
     assert 77_000 < one <= 78_000  # 100 s - 20 s reserve - 2 s per fragment
-    op.header_len = 937
+    op.header_len += 1
     assert 1_990 < one - c.budget_ms(op) <= 2_010
     op = core_mod._Op(mode=p.Mode.WRITE, user=None, user_bytes=None, path=b"f", file_bytes=0)
     op.header_len = 10
@@ -1356,6 +1500,25 @@ async def test_status_failures_after_result_are_only_logged(
     assert c.fenced is None
     assert "ConnectionResetError: exit-status RPC reset" in caplog.text
     assert "teardown failed" in caplog.text
+
+
+async def test_stdout_read_failure_after_result_is_only_logged(
+    tg: Spawner, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    real_receive = FakeProcess.receive
+
+    async def reset(self: FakeProcess) -> bytes:
+        chunk = await real_receive(self)
+        if not chunk:
+            raise ConnectionResetError("stdout reset")
+        return chunk
+
+    monkeypatch.setattr(FakeProcess, "receive", reset)
+    c = make_core(FakeTransport(tg, exec_script(b"delivered")))
+    result = await c.exec(["x"])
+    assert (result.success, result.stdout) == (True, "delivered")
+    assert c.fenced is None
+    assert "ConnectionResetError: stdout reset" in caplog.text
 
 
 async def test_input_stops_at_the_host_deadline(

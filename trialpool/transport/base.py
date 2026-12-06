@@ -42,7 +42,12 @@ class LauncherProcess(abc.ABC):
 
     @abc.abstractmethod
     async def wait(self) -> int | None:
-        """Wait for the exit status, or ``None`` if the transport cannot know it."""
+        """Wait for the reported exit status.
+
+        Return ``None`` if the transport has no exit status. If reading the
+        status fails, let the read exception propagate. The core treats
+        both cases as a lost acknowledgement after a valid RESULT.
+        """
 
     @abc.abstractmethod
     async def abort(self) -> None:
@@ -52,7 +57,7 @@ class LauncherProcess(abc.ABC):
 class Transport(abc.ABC):
     """Starts launcher sessions in one task container."""
 
-    #: The largest fragment ``LauncherProcess.send`` accepts.
+    #: Maximum encoded bytes per send, including frame heads. Must fit a full BIND.
     max_fragment: int = 256 * 1024 + 5
 
     @abc.abstractmethod
