@@ -1,0 +1,38 @@
+"""End-to-end tests run against the kind cluster made by ``dev/kind-up.sh``.
+
+They need ``TRIALPOOL_E2E=1`` and ``TRIALPOOL_E2E_KUBECONFIG``.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import AsyncIterator, Iterator
+
+import pytest
+import pytest_asyncio
+
+from tests.e2e.kind_cluster import kubeconfig, kubectl
+from trialpool.kube import KubeAccess
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    if os.environ.get("TRIALPOOL_E2E") == "1":
+        return
+    skip = pytest.mark.skip(reason="set TRIALPOOL_E2E=1 to run against the kind cluster")
+    for item in items:
+        if "tests/e2e/" in str(item.path):
+            item.add_marker(skip)
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def kube() -> AsyncIterator[KubeAccess]:
+    access = await KubeAccess.load(config_file=kubeconfig())
+    yield access
+    await access.aclose()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _remove_leftover_sandboxes() -> Iterator[None]:
+    yield
+    if os.environ.get("TRIALPOOL_E2E") == "1":
+        kubectl("delete", "sandbox", "-l", "trialpool-e2e=1", "--wait=false", check=False)
