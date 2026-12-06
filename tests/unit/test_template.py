@@ -77,6 +77,9 @@ def test_wiring() -> None:
         {"name": "A", "value": "1"},
         {"name": "TRIALPOOL_CONTAINER_NAME", "value": "task"},
         {"name": "TRIALPOOL_POD_UID_FILE", "value": "/.trialpool-meta/uid"},
+        {"name": "TRIALPOOL_INSTANCE_DIR", "value": "/.trialpool-instance"},
+        # Empty, so an inherited value cannot add a group.
+        {"name": "TRIALPOOL_EXTRA_GIDS", "value": ""},
     ]
     assert t["volumeMounts"][1:] == [
         {"name": "trialpool-launcher", "mountPath": "/.trialpool", "readOnly": True},
@@ -95,6 +98,16 @@ def test_custom_launcher_path() -> None:
     assert spec["initContainers"][0]["command"] == ["/launcher", "install", "/opt/tp/bin/launcher"]
     assert task(spec)["volumeMounts"][1]["mountPath"] == "/opt/tp/bin"
     assert task(spec)["command"][0] == "/opt/tp/bin/launcher"
+
+
+def test_launcher_path_survives_kubelet_expansion() -> None:
+    # kubelet expands $(VAR) and $$ in command and args, not in mount paths.
+    spec = wire(launcher_path="/opt/tp-$(HOME)-$$/launcher")
+    install = spec["initContainers"][0]["command"]
+    assert install == ["/launcher", "install", "/opt/tp-$$(HOME)-$$$$/launcher"]
+    assert task(spec)["command"][0] == "/opt/tp-$$(HOME)-$$$$/launcher"
+    assert task(spec)["volumeMounts"][1]["mountPath"] == "/opt/tp-$(HOME)-$$"
+    assert spec["initContainers"][0]["volumeMounts"][0]["mountPath"] == "/opt/tp-$(HOME)-$$"
 
 
 @pytest.mark.parametrize(

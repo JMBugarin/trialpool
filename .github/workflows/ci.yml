@@ -113,9 +113,12 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install
+        # Evidence jobs use the tested pin set, Inspect included; the unit
+        # jobs keep the declared ranges.
         run: |
           uv venv
-          uv pip install -e ".[test]"
+          uv pip install -e ".[test]" -c constraints/tested.txt
+          uv pip list
       - name: Build the launcher
         run: OUT_DIR="$RUNNER_TEMP/launcher" dev/launcher-build.sh
       - name: Contract tests
@@ -147,9 +150,12 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install
+        # Evidence jobs use the tested pin set, Inspect included; the unit
+        # jobs keep the declared ranges.
         run: |
           uv venv
-          uv pip install -e ".[test]"
+          uv pip install -e ".[test]" -c constraints/tested.txt
+          uv pip list
       - name: Create the cluster
         run: dev/kind-up.sh
       - name: End-to-end tests

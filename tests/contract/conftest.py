@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from tests.contract.docker_launcher import RUN_LABEL, build_launcher, docker
+from tests.strict_skips import guard
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
@@ -23,6 +24,13 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     for item in items:
         if "tests/contract/" in str(item.path):
             item.add_marker(skip)
+
+
+# Only upstream's root-read case may skip.
+pytest_runtest_makereport, pytest_make_collect_report = guard(
+    "TRIALPOOL_CONTRACT",
+    {"tests/contract/test_self_check.py::test_read_file_not_allowed[debian-root]"},
+)
 
 
 @pytest.fixture(scope="session")

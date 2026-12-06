@@ -31,6 +31,8 @@ META_VOLUME = "trialpool-meta"
 META_DIR = "/.trialpool-meta"
 INSTALL_CONTAINER = "trialpool-install"
 LAUNCHER_SIZE = "64Mi"
+#: The launcher's instance directory (launcher/internal/config).
+INSTANCE_DIR = "/.trialpool-instance"
 
 _DNS_LABEL = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
 _RESERVED_ENV = (
@@ -135,20 +137,28 @@ def wire_pod_spec(
         {
             "name": INSTALL_CONTAINER,
             "image": installer_image,
-            "command": ["/launcher", "install", launcher_path],
+            "command": ["/launcher", "install", escape_kubelet(launcher_path)],
             "volumeMounts": [{"name": LAUNCHER_VOLUME, "mountPath": launcher_dir}],
             "securityContext": {"runAsUser": 0, "runAsGroup": 0},
         },
     )
     mounts.append({"name": LAUNCHER_VOLUME, "mountPath": launcher_dir, "readOnly": True})
     mounts.append({"name": META_VOLUME, "mountPath": META_DIR, "readOnly": True})
+    # Every launcher setting is explicit, so neither the image's environment
+    # nor envFrom can supply one (explicit env takes precedence over both).
     env.append({"name": "TRIALPOOL_CONTAINER_NAME", "value": container})
     env.append({"name": "TRIALPOOL_POD_UID_FILE", "value": f"{META_DIR}/uid"})
-    gids = _pod_gids(out)
-    if gids:
-        env.append({"name": "TRIALPOOL_EXTRA_GIDS", "value": ",".join(map(str, gids))})
+    env.append({"name": "TRIALPOOL_INSTANCE_DIR", "value": INSTANCE_DIR})
+    env.append({"name": "TRIALPOOL_EXTRA_GIDS", "value": ",".join(map(str, _pod_gids(out)))})
 
-    task["command"] = [launcher_path, "boot", "--", *(escape_kubelet(a) for a in entrypoint)]
+    # kubelet expands $(VAR) in command and args, so every element is
+    # escaped; the exec API and volume mounts use the literal path.
+    task["command"] = [
+        escape_kubelet(launcher_path),
+        "boot",
+        "--",
+        *(escape_kubelet(a) for a in entrypoint),
+    ]
     task.pop("args", None)
     task["workingDir"] = working_dir
     return out

@@ -274,7 +274,10 @@ digest-pinned init container into a read-only task-container mount backed by
 an `emptyDir` with a 64 MiB limit. The installer verifies the copy and
 sets mode 0555. The trusted renderer uses `launcher_path` (default
 `/.trialpool/launcher`) for installation, validation, bootstrap and both
-transports' argv. Validate the actual mount, installer image and absolute
+transports' argv. Kubelet expands `$(NAME)` and `$$` in a container's
+command and args only, so the installer's destination and the task
+command carry the path escaped (each `$` doubled), while mount paths and
+the exec API's `command` values carry it literally. Validate the actual mount, installer image and absolute
 path on the template and bound Pod. Hardened containers lack the
 capabilities and host mounts needed to alter the mount.
 
@@ -331,11 +334,14 @@ shell-based setup scripts still require a shell in the image (section 2.1).
 **Subcommands and settings.** The binary runs `serve` (5.1),
 `boot -- [program...]`, `install DEST` (the init container's verified
 copy), `install-scorer PATH` (14.4) and `version`. The trusted template
-sets the deployment settings in the task container's environment:
-`TRIALPOOL_CONTAINER_NAME` (a DNS label, required by `serve`),
-`TRIALPOOL_POD_UID_FILE` (default `/.trialpool-meta/uid`),
-`TRIALPOOL_INSTANCE_DIR` (default `/.trialpool-instance`) and
-`TRIALPOOL_EXTRA_GIDS` (section 6). Settings paths must be clean absolute
+sets every deployment setting explicitly in the task container's `env`,
+which takes precedence over the image environment and `envFrom`, so
+neither can supply one: `TRIALPOOL_CONTAINER_NAME` (a DNS label,
+required by `serve`), `TRIALPOOL_POD_UID_FILE` (default
+`/.trialpool-meta/uid`), `TRIALPOOL_INSTANCE_DIR` (default
+`/.trialpool-instance`) and `TRIALPOOL_EXTRA_GIDS` (section 6; empty when
+the Pod sets no groups). The renderer refuses a task container whose own
+`env` already names one. Settings paths must be clean absolute
 paths below `/`, with no `.` or `..` component and no repeated or trailing
 slash. Before creating the record, `boot` resolves symbolic links in the
 ancestors, because mkdir follows them, and refuses the resolved path when
@@ -541,18 +547,28 @@ rather than attempting to splice or replay a frame.
   stage 0 resolves the identity aside while the setup budget, CANCEL and
   signals stay in force, and bounds handing the binding to stage 1 by the
   same deadline. A late lookup finds the session ended, without READY or
-  stage 1.
+  stage 1. A select with several ready cases takes any of them, so the
+  lookup answer or stage 1's verification can be taken while the deadline
+  or a CANCEL is also ready. Stage 0 therefore checks again immediately
+  before it creates stage 1 and before READY: a pending CANCEL,
+  cancelling signal or out-of-order frame ends the session first, then a
+  setup deadline that has passed by the clock. Neither transition happens
+  after the setup budget has expired.
 - The host derives BUDGET_MS from the remaining claim lifetime (for all
   modes) and, for files, the smaller of that and `file_timeout_s` plus
   1 s per rounded-up MiB (write contents for write, LIMIT for read). Use a
   monotonic clock and subtract the 20 s termination reserve and outstanding
   setup budget from the claim lifetime. Fail before HEADER if the result is
   nonpositive. Floor that budget to integer milliseconds; round a positive
-  command timeout up to integer milliseconds. Exec's explicit command
+  command timeout up to integer milliseconds. The timeout is compared with
+  the wire limit in seconds before it is converted, so a finite value too
+  large to convert is handled like infinity. An unbounded claim lifetime
+  saturates BUDGET_MS at the wire limit. Exec's explicit command
   deadline must fit strictly inside BUDGET_MS; reject an incompatible
   timeout before dispatch with `TransportError` kind `lifetime_exceeded`.
   That includes a timeout at or above the wire limit (`MAX_DURATION_MS`,
-  or infinity), which is rejected before the HEADER is encoded.
+  any larger finite value, or infinity), which is rejected before the
+  HEADER is encoded.
   BUDGET_MS reserves 2 s per HEADER fragment. A silent exec
   without a timeout may live until the hard budget. Silence by itself
   during execution is no proof of failure.
@@ -867,8 +883,22 @@ Open an aiohttp websocket with
 `protocols=("v5.channel.k8s.io", "v4.channel.k8s.io")`; validate the
 selected protocol before sending anything. Refresh kubeconfig credentials
 (including exec plugin credentials) before each upgrade. Use the
-kubeconfig CA, client certificate, certificate verification and proxy-url
-settings. An HTTP 401 permits one refreshed upgrade.
+kubeconfig CA, client certificate, certificate verification and
+`tls-server-name` settings. An HTTP 401 permits one refreshed upgrade.
+Redirects are never followed, including on the upgrade, where aiohttp
+offers no option to stop them.
+
+The proxy is the cluster's `proxy-url`, otherwise `HTTPS_PROXY` or
+`HTTP_PROXY` (upper case first) for the server's scheme, unless
+`NO_PROXY` exempts the server, as Go's `http.ProxyFromEnvironment`
+decides: `*`, IP addresses, CIDR ranges and domain suffixes (a leading
+`.` or `*.` matches subdomains only), each with an optional port.
+`localhost` and loopback addresses are never proxied, and a value without
+a scheme means `http://`. Only `http://` proxies are supported: aiohttp
+would apply the cluster's CA, client certificate and verification
+settings to an `https://` proxy connection as well, so an `https://` or
+`socks5://` proxy is a `ConfigurationError`. aiohttp's own proxy and
+netrc lookups are off.
 
 Send the verified container name and `stdin=true&stdout=true&stderr=true&tty=false`.
 Encode `launcher_path` and `serve` as two separate `command` query values.
@@ -887,7 +917,10 @@ Implementation (`trialpool/transport/podexec.py`, `trialpool/kube.py`):
 - The kubeconfig context is resolved once. Before each upgrade the
   credentials are reloaded (a token file is read again; an exec plugin runs
   again when its credential has expired, and a 401 discards it). A plugin
-  that fails while the context is resolved is a `ConfigurationError`.
+  that exits 0 with neither a token nor a client certificate and key has
+  failed. The credential it was meant to replace is discarded before it
+  runs, so a failed reload never sends the old one. A plugin that fails
+  while the context is resolved is a `ConfigurationError`.
 - A refusal before the upgrade (any HTTP status other than 101), an
   unreachable server or proxy, and a credential failure raise
   `TransportStartError`: nothing reached the container. The error is
@@ -896,18 +929,25 @@ Implementation (`trialpool/transport/podexec.py`, `trialpool/kube.py`):
   `binding` failures, because the pod or container can no longer run
   sessions; 408, 429 and 5xx are retryable `connect` failures; any other
   status is a terminal `connect` failure. An unreachable server or proxy
-  and a credential failure are retryable `connect` failures. A failure
+  and a credential failure are retryable `connect` failures. A redirect
+  is refused before a second request and classified by its status, as a
+  terminal `connect` failure. A proxy that answers the CONNECT request
+  with an error is a `connect` failure: retryable for 408, 429 and 5xx,
+  terminal otherwise, 407 included. A failure
   after the server switched protocols, including a subprotocol that was
   not offered, leaves the start unknown.
 - One websocket message carries one host fragment on channel 0. Empty
   messages on channels 1 to 3 announce the channels and are ignored. Text
-  messages, other channels, an empty message and a status larger than
-  64 KiB are stream faults: output ends and `wait()` raises.
+  messages, other channels, an empty message, a message of 4 MiB or more
+  and a status larger than 64 KiB are stream faults: output ends and
+  `wait()` raises.
 - Channel 3 bytes are joined until the stream closes and parsed once; two
   statuses do not parse. `ExitCode` must be a decimal integer from 1 to
   2^31 - 1 without a sign or leading zero.
-- Output read ahead of the session core is bounded (4 MiB); reading the
-  socket pauses until the core catches up.
+- Output read ahead of the session core is bounded. The queues hold at
+  most 4 MiB; a message that would take them past it waits unread until
+  the core catches up, so at most one more message, under 4 MiB, is held,
+  apart from aiohttp's and the socket's buffers.
 - Silent sessions send a websocket ping after 30 s without traffic; no pong
   within 15 s ends the stream. `abort()` waits at most 1 s for the closing
   handshake.
@@ -1744,8 +1784,11 @@ Implemented so far:
 - `tests/unit/test_podexec.py` runs the pod-exec transport against a local
   exec endpoint: the request URL and subprotocols, v4 and v5 end of input,
   split and announced channel messages, every status form, typed
-  refusals, 401 refresh for token files and exec plugins, unreachable
-  servers, bounded read-ahead, keepalive, prompt teardown, and whole
+  refusals, 401 refresh for token files and exec plugins, exec plugins
+  that return no credential, refused redirects, proxies from `proxy-url`
+  and the environment (CONNECT tunnels and their refusals, `NO_PROXY`
+  rules, unsupported schemes), unreachable servers, bounded read-ahead
+  with messages near the size limit, keepalive, prompt teardown, and whole
   operations through the session core with the scripted launcher behind
   the endpoint.
 - `tests/e2e` (`TRIALPOOL_E2E=1`, `TRIALPOOL_E2E_KUBECONFIG`) runs on the
@@ -1756,15 +1799,23 @@ Implemented so far:
   container. Inspect's unchanged self-check runs over the pod-exec
   transport in the contract suite's three configurations. Each run labels
   its Sandboxes with its own run ID and deletes only those.
+- In the contract and e2e suites, any skip other than upstream's root-read
+  case fails the run, including a module skipped at collection
+  (`tests/strict_skips.py`), and the xfails are strict. Both CI jobs install the pin set in `constraints/tested.txt`,
+  Inspect included, and build the launcher with the Go image pinned by
+  digest; the unit jobs keep the declared ranges.
 - `dev/launcher-itest.sh` runs the Go unit and Linux integration suites as
   root in a throwaway container, under runc, runsc and the race detector.
   It mounts the repository read-only for the shared vectors. The
   integration tests also build a launcher linked with
   `-X .../serve.forceFallback=pidfd,children`, which forces the
   non-pidfd and direct-child containment paths; release builds leave it
-  empty. Another links `-X .../serve.testSetupBudget=1s` and
-  `-X .../serve.testLookupDelay=5s` to show that a stalled identity
-  lookup still ends at the setup deadline or at CANCEL, without READY.
+  empty. Others link `-X .../serve.testSetupBudget=1s` with one delay:
+  `testLookupDelay=5s` shows that a stalled identity lookup still ends at
+  the setup deadline or at CANCEL, without READY; `testSpawnDelay` and
+  `testReadyDelay` hold the session past the deadline at the two setup
+  transitions, with and without a pending CANCEL, and show that stage 1
+  is not created at the first and READY is not sent at the second.
   gVisor comes from its release apt channel, and CI logs
   `runsc --version`.
 

@@ -981,13 +981,13 @@ class SandboxCore:
         if timeout is not None:
             if not timeout > 0:
                 raise ValueError(f"timeout must be positive, got {timeout!r}")
-            # Beyond the wire ceiling the value is clamped to it, which
-            # _execute rejects as lifetime_exceeded (5.6).
-            timeout_ms = (
-                min(math.ceil(timeout * 1000), p.MAX_DURATION_MS)
-                if math.isfinite(timeout)
-                else p.MAX_DURATION_MS
-            )
+            # At or beyond the wire ceiling the value is clamped to it, which
+            # _execute rejects as lifetime_exceeded (5.6). The comparison is
+            # in seconds, before a huge finite value can overflow to infinity.
+            if timeout >= p.MAX_DURATION_MS / 1000:
+                timeout_ms = p.MAX_DURATION_MS
+            else:
+                timeout_ms = min(math.ceil(timeout * 1000), p.MAX_DURATION_MS)
         if input is None:
             stdin = b""
         elif isinstance(input, str):

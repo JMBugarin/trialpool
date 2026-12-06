@@ -17,7 +17,7 @@ import re
 
 import aiohttp
 
-from trialpool.kube import KubeAccess
+from trialpool.kube import KubeAccess, RedirectRefused
 from trialpool.transport.base import LauncherProcess, Transport, TransportStartError
 
 PROTOCOLS = ("v5.channel.k8s.io", "v4.channel.k8s.io")
@@ -29,8 +29,12 @@ _CLOSE_CHANNEL = 255  # v5: a message [255, channel] closes that channel.
 HEARTBEAT_S = 30.0
 #: How long ``abort`` waits for the closing handshake.
 CLOSE_S = 1.0
-#: Received output buffered ahead of the session core before reading pauses.
+#: Output queued ahead of the session core. A message that would take the
+#: queue past this waits, unread from the socket, until the core catches up,
+#: so at most one more message is held in memory while the queue is full.
 BUFFER_BYTES = 4 * 1024 * 1024
+#: The largest websocket message accepted.
+MAX_MESSAGE_BYTES = 4 * 1024 * 1024
 #: The largest status message accepted on channel 3.
 STATUS_BYTES = 64 * 1024
 
@@ -102,7 +106,7 @@ class PodExecTransport(Transport):
                     timeout=aiohttp.ClientWSTimeout(ws_receive=None, ws_close=CLOSE_S),
                     autoclose=True,
                     autoping=True,
-                    max_msg_size=4 * 1024 * 1024,
+                    max_msg_size=MAX_MESSAGE_BYTES,
                 )
             except aiohttp.WSServerHandshakeError as exc:
                 if exc.status == 101:
@@ -111,10 +115,28 @@ class PodExecTransport(Transport):
                 if exc.status == 401 and attempt == 1:
                     continue
                 raise refusal(exc.status, exc.message) from exc
-            except (aiohttp.ClientConnectorError, aiohttp.ClientHttpProxyError) as exc:
+            except RedirectRefused as exc:
+                # Redirects are never followed, so nothing else was asked.
+                raise refusal(exc.status, f"redirect to {exc.location!r}") from exc
+            except aiohttp.ClientHttpProxyError as exc:
+                raise proxy_refusal(exc.status, exc.message) from exc
+            except aiohttp.ClientConnectorError as exc:
                 # No request reached the API server.
                 raise TransportStartError(f"cannot reach the API server: {exc}") from exc
         raise AssertionError("unreachable")
+
+
+def proxy_refusal(status: int, message: str) -> TransportStartError:
+    """Classify a proxy's answer to CONNECT: the API server was never reached.
+
+    A refused tunnel (407 proxy authentication, 403 and the like) stays
+    refused for the same proxy settings, so it is terminal; a proxy that
+    timed out, was rate limited or could not reach the server may succeed
+    later.
+    """
+    text = f"the proxy refused the tunnel to the API server with HTTP {status}: {message}"
+    retryable = status in (408, 429) or status >= 500
+    return TransportStartError(text, kind="connect", retryable=retryable)
 
 
 def refusal(status: int, message: str) -> TransportStartError:
@@ -187,11 +209,11 @@ class _PodExecProcess(LauncherProcess):
             return
         if not payload:
             return  # servers announce channels with empty messages
-        (self._stdout if channel == STDOUT else self._stderr).put_nowait(payload)
-        self._buffered += len(payload)
-        if self._buffered > BUFFER_BYTES:
+        while self._buffered and self._buffered + len(payload) > BUFFER_BYTES:
             self._space.clear()
             await self._space.wait()
+        (self._stdout if channel == STDOUT else self._stderr).put_nowait(payload)
+        self._buffered += len(payload)
 
     async def _next(self, queue: asyncio.Queue[bytes]) -> bytes:
         chunk = await queue.get()
@@ -199,8 +221,7 @@ class _PodExecProcess(LauncherProcess):
             queue.put_nowait(b"")  # end of stream stays visible
             return b""
         self._buffered -= len(chunk)
-        if self._buffered <= BUFFER_BYTES:
-            self._space.set()
+        self._space.set()
         return chunk
 
     async def receive(self) -> bytes:

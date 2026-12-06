@@ -40,10 +40,27 @@ const (
 )
 
 // Test-build settings, empty in release builds. The integration tests link
-// a launcher with -X .../serve.testSetupBudget=1s and
-// -X .../serve.testLookupDelay=5s to show that a stalled identity lookup
-// cannot outlast the setup budget (section 5.6).
-var testSetupBudget, testLookupDelay string
+// launchers with -X .../serve.testSetupBudget=1s and one delay:
+// testLookupDelay stalls the identity lookup, testSpawnDelay holds the
+// session after the lookup answers and before stage 1 is created, and
+// testReadyDelay holds it after stage 1 verifies and before READY. They show
+// that the setup deadline and CANCEL still decide each setup transition
+// (section 5.6).
+var testSetupBudget, testLookupDelay, testSpawnDelay, testReadyDelay string
+
+// testBuild reports whether any test-build setting is present.
+func testBuild() bool {
+	return testSetupBudget != "" || testLookupDelay != "" || testSpawnDelay != "" || testReadyDelay != ""
+}
+
+// testHold sleeps for a test-build delay and notes it on the diagnostic
+// channel. Release builds never hold.
+func (s *session) testHold(setting, where string) {
+	if d, err := time.ParseDuration(setting); err == nil && d > 0 {
+		s.diag.printf("launcher: test build: holding %s for %v", where, d)
+		time.Sleep(d)
+	}
+}
 
 // setupBudget is the startup-to-READY budget.
 func setupBudget() time.Duration {
@@ -320,6 +337,10 @@ func (s *session) run(inst [proto.InstanceLen]byte) int {
 			return s.finishIdle(errorResult(s, proto.KindInternal, proto.EffectsNone), true)
 		}
 	}
+	s.testHold(testSpawnDelay, "before stage 1")
+	if r := s.setupCheck(setupDeadline); r != nil {
+		return r()
+	}
 	if r := s.startStage1(id, setupDeadline); r != nil {
 		return s.finish(r)
 	}
@@ -353,6 +374,10 @@ func (s *session) run(inst [proto.InstanceLen]byte) int {
 		case <-s.w.dead:
 			return s.finishIdle(errorResult(s, proto.KindInternal, proto.EffectsNone), true)
 		}
+	}
+	s.testHold(testReadyDelay, "before READY")
+	if r := s.setupCheck(setupDeadline); r != nil {
+		return r()
 	}
 	s.w.control(proto.FrameReady, nil)
 
@@ -412,6 +437,41 @@ func (s *session) preHeaderFrame(ev frameEvent) func() int {
 		return func() int { return s.finishIdle(s.result(proto.StatusCancelled, proto.EffectsNone), true) }
 	}
 	return func() int { return s.badHeader(nil) }
+}
+
+// setupCheck runs at the two setup transitions: before stage 1 is created
+// and before READY. When several select cases are ready, Go picks one at
+// random, so the lookup answer or stage 1's verification can be taken while
+// the setup deadline has passed or a CANCEL, signal or out-of-order frame is
+// waiting. Those end the session instead, termination requests first. It
+// returns a finisher when the session must end.
+func (s *session) setupCheck(deadline time.Time) func() int {
+	cancelled := func() int { return s.finishIdle(s.result(proto.StatusCancelled, proto.EffectsNone), true) }
+	select {
+	case ev := <-s.frames:
+		// Before READY the host may only send CANCEL or close its side.
+		return s.preHeaderFrame(ev)
+	default:
+	}
+	for pending := true; pending; {
+		select {
+		case sig := <-s.sigs:
+			if isCancelSignal(sig) {
+				return cancelled
+			}
+		default:
+			pending = false
+		}
+	}
+	select {
+	case <-s.w.dead:
+		return func() int { return s.finishIdle(errorResult(s, proto.KindInternal, proto.EffectsNone), true) }
+	default:
+	}
+	if !time.Now().Before(deadline) {
+		return func() int { return s.finishIdle(errorResult(s, proto.KindDeadline, proto.EffectsNone), true) }
+	}
+	return nil
 }
 
 // badHeader reports a malformed or out-of-order BIND or HEADER.
@@ -486,9 +546,7 @@ type identity struct {
 // target resolves BIND USER. It only reads files and the process's own
 // credentials, so the session can abandon it at the setup deadline.
 func (s *session) target() identity {
-	if d, err := time.ParseDuration(testLookupDelay); err == nil && d > 0 {
-		time.Sleep(d)
-	}
+	s.testHold(testLookupDelay, "in the identity lookup")
 	cur, err := sysx.CurrentCreds()
 	if err != nil {
 		return identity{err: err}
@@ -532,8 +590,9 @@ func (s *session) startStage1(id identity, setupDeadline time.Time) *proto.Resul
 	if forceFallback != "" {
 		s.diag.printf("launcher: test build: containment fallbacks forced (%s)", forceFallback)
 	}
-	if testSetupBudget != "" || testLookupDelay != "" {
-		s.diag.printf("launcher: test build: setup budget %q, lookup delay %q", testSetupBudget, testLookupDelay)
+	if testBuild() {
+		s.diag.printf("launcher: test build: setup budget %q, delays: lookup %q, spawn %q, ready %q",
+			testSetupBudget, testLookupDelay, testSpawnDelay, testReadyDelay)
 	}
 	if id.unsupported {
 		return errorResult(s, proto.KindUserNotSupported, proto.EffectsNone)
@@ -641,6 +700,9 @@ func (s *session) startStage1(id identity, setupDeadline time.Time) *proto.Resul
 		return errorResult(s, proto.KindInternal, proto.EffectsNone)
 	}
 	s.sup = sup
+	if testBuild() {
+		s.diag.printf("launcher: test build: stage 1 started")
+	}
 	if ptyMaster >= 0 {
 		s.master = sysx.Pollable(ptyMaster, "pty")
 	}

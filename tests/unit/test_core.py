@@ -11,6 +11,7 @@ import errno
 import json
 import math
 import struct
+import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from typing import Any
@@ -1648,7 +1649,9 @@ async def test_configuration_errors_from_start_pass_through(tg: Spawner, fast: N
 
 
 @pytest.mark.parametrize(
-    "seconds", [10_000_000_000, math.inf, p.MAX_DURATION_MS / 1000], ids=["1e10", "inf", "ceiling"]
+    "seconds",
+    [10_000_000_000, 1e308, sys.float_info.max, math.inf, p.MAX_DURATION_MS / 1000],
+    ids=["1e10", "1e308", "float-max", "inf", "ceiling"],
 )
 async def test_timeouts_beyond_the_wire_limit_exceed_the_lifetime(
     tg: Spawner, seconds: float
