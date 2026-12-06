@@ -46,6 +46,7 @@ from trialpool import identity as ids
 from trialpool.config import CONFIG_FILES, EnvironmentSpec, TrialpoolConfig
 from trialpool.core import CoreSettings, ProbeReport, SandboxCore
 from trialpool.errors import ConfigurationError, InfraError, TrialpoolError
+from trialpool.gc import collect
 from trialpool.kube import KubeAccess
 from trialpool.kubeapi import WARM_POOLS, ApiError, ApiUnavailable, KubeApi, path
 from trialpool.lifecycle import Allocation, Binding, Lifecycle
@@ -576,10 +577,16 @@ class TrialpoolSandboxEnvironment(SandboxEnvironment):
 
     @classmethod
     async def cli_cleanup(cls, id: str | None) -> None:
-        raise NotImplementedError(
-            "inspect sandbox cleanup trialpool is not available yet; leftover claims expire at "
-            "their shutdownTime"
-        )
+        """``inspect sandbox cleanup trialpool [ID]`` (12.7).
+
+        Uses the current kubeconfig context and its namespace. ``ID`` limits
+        the pass to one verified claim's holder generation; without it, every
+        managed claim and holder Lease in the namespace is considered. A live
+        holder is never overridden: that takes ``trialpool gc --force``.
+        """
+        code = await collect("inspect sandbox cleanup trialpool", claim=id)
+        if code:
+            raise SystemExit(code)
 
     # --- operations ----------------------------------------------------------------------
 

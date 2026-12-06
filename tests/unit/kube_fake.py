@@ -474,14 +474,17 @@ class Controller:
         return None
 
 
-def write_kubeconfig(directory: Path, server: str) -> str:
+def write_kubeconfig(directory: Path, server: str, *, namespace: str | None = None) -> str:
     """A token kubeconfig for the fake API server."""
+    context: dict[str, str] = {"cluster": "fake", "user": "u"}
+    if namespace is not None:
+        context["namespace"] = namespace
     config = {
         "apiVersion": "v1",
         "kind": "Config",
         "current-context": "fake",
         "clusters": [{"name": "fake", "cluster": {"server": server}}],
-        "contexts": [{"name": "fake", "context": {"cluster": "fake", "user": "u"}}],
+        "contexts": [{"name": "fake", "context": context}],
         "users": [{"name": "u", "user": {"token": "fake-token"}}],
     }
     target = directory / "kubeconfig"

@@ -696,6 +696,14 @@ class KubeAccess:
         return access
 
     @property
+    def namespace(self) -> str:
+        """The context's namespace, as kubectl selects it: ``default`` when unset."""
+        current = self._loader.current_context
+        context = current.get("context") if isinstance(current, dict) else None
+        value = context.get("namespace") if isinstance(context, dict) else None
+        return value if isinstance(value, str) and value else "default"
+
+    @property
     def tls_server_name(self) -> str | None:
         name: str | None = self._configuration.tls_server_name
         return name

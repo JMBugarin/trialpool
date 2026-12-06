@@ -150,6 +150,11 @@ def pod_name_of(sandbox: dict[str, Any]) -> str:
     )
 
 
+def claim_scope(server: str, namespace: str) -> str:
+    """The cluster and namespace recorded on every Lease and claim (12.3, 12.7)."""
+    return json.dumps({"server": server, "namespace": namespace}, separators=(",", ":"))
+
+
 # --- records --------------------------------------------------------------------
 
 
@@ -269,9 +274,7 @@ class Lifecycle:
         self.task = task
         self.revision = revision
         self.server = str(api.access.server)
-        self.scope = json.dumps(
-            {"server": self.server, "namespace": self.namespace}, separators=(",", ":")
-        )
+        self.scope = claim_scope(self.server, self.namespace)
 
     # --- allocation --------------------------------------------------------------
 

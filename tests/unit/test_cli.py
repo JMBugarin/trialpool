@@ -1,4 +1,4 @@
-"""The console script exists and refuses to pretend before it is implemented."""
+"""The console script exists and refuses to pretend for what is not implemented."""
 
 import pytest
 
@@ -8,7 +8,6 @@ from trialpool.cli import NOT_IMPLEMENTED, main
 @pytest.mark.parametrize(
     "argv",
     [
-        ["gc", "--run-id", "abc"],
         ["connect", "--handle", "7a018956e69f4bc3b34b748383bdec71"],
         ["template", "check", "python-312"],
     ],

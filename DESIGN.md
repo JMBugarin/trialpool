@@ -1425,10 +1425,29 @@ holder, with the same identity, CAS and UID checks. `--dry-run` does
 no writes. Exit code 2 reports selected active/unknown holders that
 prevent full cleanup. List live skips explicitly.
 
+Claims are listed before Leases: a holder Lease exists before any claim
+that names it, so a listed claim's Lease is in the later list unless it
+was deleted or does not carry the run label; then it is read by name
+before the claim is treated as an orphan. Objects are grouped by Lease
+name. A Lease that fails verification, or whose claims carry another
+holder's identity or attempt token, is skipped with its claims. A
+renewTime that cannot be parsed counts as live. Fencing is retried up
+to three times when the Lease changed for another reason. A claim that
+changed between selection and its delete (UID, owner UID or coherence)
+is skipped, and the fenced Lease is then kept: deleting the owner would
+let Kubernetes collect a claim GC did not verify, and the next pass
+finds the generation fenced. Exit code 0 means everything selected was
+deleted (or already gone), 2 that something selected was left (live,
+unverified, changed, or an unknown ID), and 1 a kubeconfig or API
+failure, after printing what was done until then.
+
 `inspect sandbox cleanup trialpool [ID]` runs the same ownership,
-liveness and fencing checks. ID limits it to one verified claim name.
-Without ID, scan only managed claims in the selected context/namespace.
-Neither form overrides a live holder; the operator can use explicit
+liveness and fencing checks with the current kubeconfig context and its
+namespace (`default` when unset), and exits the same way. ID limits it
+to one verified claim name and that claim's holder generation; an ID
+that names no managed claim exits 2. Without ID, scan only managed
+claims and holder Leases in that context/namespace, of any run. Neither
+form overrides a live holder; the operator can use explicit
 `trialpool gc --run-id ... --force` for that.
 
 ### 12.8 Labels and annotations
@@ -1873,6 +1892,18 @@ Implemented so far:
   GC), sessions still open at cleanup, `task_init`'s read-only pool
   checks, and `task_cleanup` retiring leftovers, retaining without
   cleanup, and leaving another open run's environments alone.
+- `tests/unit/test_gc.py` abandons allocations made by the real lifecycle
+  on the same fake API and runs 12.7 over them: list order, fence before
+  the claim sweep and the Lease last, live and debug-live holders skipped
+  unless forced, an unreadable renewTime counted as live, retained,
+  released and fenced holders taken at once, dry runs without writes,
+  another run left alone, orphans by owner UID (including a Lease
+  recreated under the same name), incoherent claims and Leases (scope,
+  run, token, labels, owners, state, an unlisted Lease, a claim naming
+  another holder), CAS conflicts (a renewal that wins, an unrelated change
+  retried, a Lease that keeps changing, a Lease deleted meanwhile), claims
+  changed or replaced before their delete (the fenced Lease kept), API
+  failures, and both entry points' output, exit codes and namespaces.
 - `tests/contract` (`TRIALPOOL_CONTRACT=1`) runs Inspect's unchanged
   self-check against the real launcher through
   `docker exec -i CONTAINER /.trialpool/launcher serve`. Containers start
