@@ -872,6 +872,30 @@ carry the launcher's nonzero exit. Treat other channel 3 failures as
 transport faults. A command exit comes from TPL/1 RESULT. Neither v4
 nor v5 needs a remote half-close. No port-forward or daemon is used.
 
+Implementation (`trialpool/transport/podexec.py`, `trialpool/kube.py`):
+
+- The kubeconfig context is resolved once. Before each upgrade the
+  credentials are reloaded (a token file is read again; an exec plugin runs
+  again when its credential has expired, and a 401 discards it). A plugin
+  that fails while the context is resolved is a `ConfigurationError`.
+- A refusal before the upgrade (any HTTP status other than 101), an
+  unreachable server or proxy, and a credential failure raise
+  `TransportStartError`: nothing reached the container. A failure after
+  the server switched protocols, including a subprotocol that was not
+  offered, leaves the start unknown.
+- One websocket message carries one host fragment on channel 0. Empty
+  messages on channels 1 to 3 announce the channels and are ignored. Text
+  messages, other channels, an empty message and a status larger than
+  64 KiB are stream faults: output ends and `wait()` raises.
+- Channel 3 bytes are joined until the stream closes and parsed once; two
+  statuses do not parse. `ExitCode` must be a decimal integer from 1 to
+  2^31 - 1 without a sign or leading zero.
+- Output read ahead of the session core is bounded (4 MiB); reading the
+  socket pauses until the core catches up.
+- Silent sessions send a websocket ping after 30 s without traffic; no pong
+  within 15 s ends the stream. `abort()` waits at most 1 s for the closing
+  handshake.
+
 ## 10. Sandbox-router transport
 
 ### 10.1 Deployment and sandboxd authentication
@@ -1686,6 +1710,12 @@ Implemented so far:
   timeouts, 24 concurrent sessions, output tails, retries and session
   loss. CI runs them on amd64 and arm64 under runc and runsc
   (`TRIALPOOL_CONTRACT_RUNTIME`).
+- `tests/unit/test_podexec.py` runs the pod-exec transport against a local
+  exec endpoint: the request URL and subprotocols, v4 and v5 end of input,
+  split and announced channel messages, every status form, refusals, 401
+  refresh for token files and exec plugins, unreachable servers, bounded
+  read-ahead, keepalive, prompt teardown, and whole operations through the
+  session core with the scripted launcher behind the endpoint.
 - `dev/launcher-itest.sh` runs the Go unit and Linux integration suites as
   root in a throwaway container, under runc, runsc and the race detector.
   It mounts the repository read-only for the shared vectors. The
