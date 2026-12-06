@@ -243,6 +243,8 @@ class FakeTransport(Transport):
         self._started += 1
         if script is REFUSE:
             raise TransportStartError("refused")
+        if isinstance(script, BaseException):
+            raise script
         side = Launcher()
         self.sides.append(side)
 
@@ -563,6 +565,8 @@ async def test_command_timeout(tg: Spawner) -> None:
         (err("file", 21, "openat"), IsADirectoryError, errno.EISDIR),
         (err("file", 40, "openat"), OSError, errno.ELOOP),
         (err("file", 6, "openat"), OSError, errno.ENXIO),
+        # Not TimeoutError, which only the file deadline raises (8).
+        (err("file", 110, "openat"), OSError, errno.ETIMEDOUT),
         (err("usernotsupported"), SandboxUserUnsupportedError, None),
     ],
 )
@@ -581,7 +585,10 @@ async def test_file_errors(
     if host_errno is not None:
         assert isinstance(info.value, OSError)
         assert info.value.errno == host_errno
+        assert info.value.filename == "some file"
         assert "some file" in str(info.value)
+    if exc is OSError:
+        assert type(info.value) is OSError
 
 
 async def test_read_text_binary_and_too_large(tg: Spawner) -> None:
@@ -1339,6 +1346,13 @@ async def test_launcher_failures_with_possible_effects_are_not_retried(
     assert len(transport.sides) == 1
 
 
+def test_budget_stays_on_the_wire_for_an_unbounded_lifetime(tg: Spawner) -> None:
+    c = make_core(FakeTransport(tg, REFUSE))
+    c.lifetime_deadline = math.inf
+    op = core_mod._Op(mode=p.Mode.PROBE, user=None, user_bytes=None)
+    assert c.budget_ms(op) == p.MAX_DURATION_MS
+
+
 def test_budget_accounts_for_fragments_and_file_size() -> None:
     class Sized(Transport):
         max_fragment = BIND_FRAGMENT
@@ -1592,3 +1606,186 @@ async def test_cancellation_during_a_stalled_write_fences(
     assert writes[-1][:1] == bytes([p.DATA])  # nothing follows a partial frame
     assert c.fenced is not None
     assert c.fences[0][0] == "session_lost"  # type: ignore[attr-defined]
+
+
+# --- start failures, lifetime and undelivered input (DESIGN.md, 5.6, 7.8, 13) -----
+
+
+@pytest.mark.parametrize(
+    ("failure", "kind", "starts", "retryable"),
+    [
+        (
+            TransportStartError("denied", kind="authorization", retryable=False),
+            "authorization",
+            1,
+            False,
+        ),
+        (TransportStartError("pod is gone", kind="binding", retryable=False), "binding", 1, False),
+        (TransportStartError("rate limited"), "connect", 3, True),
+        (OSError("reset before the upgrade"), "connect", 3, True),
+    ],
+    ids=["authorization", "binding", "retryable", "unknown"],
+)
+async def test_start_failures_keep_their_kind_and_retry_flag(
+    tg: Spawner, fast: None, failure: Exception, kind: str, starts: int, retryable: bool
+) -> None:
+    transport = FakeTransport(tg, failure)
+    c = make_core(transport)
+    with pytest.raises(TransportError) as info:
+        await c.exec(["x"])
+    assert (info.value.kind, info.value.retryable) == (kind, retryable)
+    assert transport._started == starts
+    assert c.fenced is None
+
+
+async def test_configuration_errors_from_start_pass_through(tg: Spawner, fast: None) -> None:
+    failure = ConfigurationError("the kubeconfig context names no cluster")
+    transport = FakeTransport(tg, failure)
+    with pytest.raises(ConfigurationError) as info:
+        await make_core(transport).probe(None)
+    assert info.value is failure
+    assert transport._started == 1
+
+
+@pytest.mark.parametrize(
+    "seconds", [10_000_000_000, math.inf, p.MAX_DURATION_MS / 1000], ids=["1e10", "inf", "ceiling"]
+)
+async def test_timeouts_beyond_the_wire_limit_exceed_the_lifetime(
+    tg: Spawner, seconds: float
+) -> None:
+    transport = FakeTransport(tg, exec_script())
+    with pytest.raises(TransportError) as info:
+        await make_core(transport).exec(["x"], timeout=seconds)
+    assert info.value.kind == "lifetime_exceeded"
+    assert transport._started == 0
+
+
+def _short_lifetime(extra: float) -> float:
+    """A lifetime leaving ``extra`` seconds of budget for a one-fragment HEADER."""
+    return core_mod.RESERVE_S + core_mod.FRAGMENT_S + extra
+
+
+async def test_retry_delay_must_fit_the_lifetime(
+    tg: Spawner, fast: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(core_mod, "RETRY_BACKOFF_S", (0.2, 0.2))
+    transport = FakeTransport(tg, REFUSE, exec_script(b"ok"))
+    c = make_core(transport, lifetime=_short_lifetime(0.1))
+    with pytest.raises(TransportError) as info:
+        await c.exec(["x"])
+    assert info.value.kind == "connect"
+    assert transport._started == 1
+
+
+async def test_retry_rechecks_the_lifetime_after_the_delay(
+    tg: Spawner, fast: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(core_mod, "RETRY_BACKOFF_S", (0.3, 0.3))
+    transport = FakeTransport(tg, REFUSE, exec_script(b"ok"))
+    c = make_core(transport)
+    refused = anyio.Event()
+    start = transport.start
+
+    async def counted_start() -> LauncherProcess:
+        refused.set()
+        return await start()
+
+    transport.start = counted_start  # type: ignore[method-assign]
+
+    async def expire_during_the_delay() -> None:
+        await refused.wait()
+        await anyio.sleep(0.1)
+        c.lifetime_deadline = time.monotonic()
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(expire_during_the_delay)
+        with pytest.raises(TransportError) as info:
+            await c.exec(["x"])
+    assert info.value.kind == "connect"
+    assert transport._started == 1
+
+
+async def test_slot_wait_rechecks_the_lifetime(tg: Spawner, fast: None) -> None:
+    transport = FakeTransport(tg, exec_script(b"ok"))
+    c = make_core(transport, lifetime=_short_lifetime(0.3))
+    c.limiter = anyio.Semaphore(1)
+    await c.limiter.acquire()
+    kinds: list[str] = []
+
+    async def call() -> None:
+        with pytest.raises(TransportError) as info:
+            await c.exec(["x"])
+        kinds.append(info.value.kind)
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(call)
+        await anyio.sleep(0.5)  # the lifetime runs out while the call waits
+        c.limiter.release()
+    assert kinds == ["lifetime_exceeded"]
+    assert transport._started == 0
+
+
+def _input_never_arrives(
+    op: str, final: dict[str, Any]
+) -> tuple[Script, Callable[[bytes], Awaitable[None]]]:
+    """The first DATA write fails; the launcher then ends the operation."""
+    writing = anyio.Event()
+
+    async def fail_data(fragment: bytes) -> None:
+        if fragment[0] == p.DATA:
+            writing.set()
+            raise BrokenPipeError("launcher stdin closed")
+
+    async def script(side: Launcher) -> None:
+        await side.hello()
+        await side.bind()
+        await side.expect(p.HEADER)
+        await side.start_io()
+        await writing.wait()
+        if op == "exec":
+            await side.send(p.OUT, b"partial")
+        await side.result(final)
+
+    return script, fail_data
+
+
+@pytest.mark.parametrize("status", ["timeout", "cancelled"])
+@pytest.mark.parametrize("op", ["exec", "write"])
+async def test_deadline_after_undelivered_input_is_infrastructure(
+    tg: Spawner, fast: None, op: str, status: str
+) -> None:
+    script, fail_data = _input_never_arrives(op, doc(op, status, cleanup=VERIFIED))
+    transport = FakeTransport(tg, script, on_send=fail_data)
+    c = make_core(transport)
+    call = (
+        c.exec(["cat"], input=b"data", timeout=5)
+        if op == "exec"
+        else c.write_file("f", b"data", user=None)
+    )
+    with pytest.raises(TransportError) as info:
+        await call
+    assert (info.value.kind, info.value.retryable) == ("write_failed", False)
+    assert "BrokenPipeError" in str(info.value)
+    assert f"ended with {status}" in str(info.value)
+    assert c.fenced is None
+    assert transport.sessions == 1
+
+
+@pytest.mark.parametrize(
+    ("final", "returncode"),
+    [
+        (doc("exec", "exited", exit_code=3, cleanup=VERIFIED), 3),
+        (doc("exec", "signaled", signal=9, cleanup=VERIFIED), 137),
+    ],
+    ids=["exited", "signaled"],
+)
+async def test_own_exit_after_undelivered_input_is_honored(
+    tg: Spawner, fast: None, final: dict[str, Any], returncode: int
+) -> None:
+    script, fail_data = _input_never_arrives("exec", final)
+    transport = FakeTransport(tg, script, on_send=fail_data)
+    c = make_core(transport)
+    result = await c.exec(["head", "-c1"], input=b"data", timeout=5)
+    assert (result.returncode, result.stdout) == (returncode, "partial")
+    assert c.fenced is None
+    assert transport.sessions == 1

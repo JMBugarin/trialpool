@@ -110,13 +110,29 @@ class PodExecTransport(Transport):
                     raise ExecStreamError(f"exec upgrade failed: {exc.message}") from exc
                 if exc.status == 401 and attempt == 1:
                     continue
-                raise TransportStartError(
-                    f"exec upgrade refused with HTTP {exc.status}: {exc.message}"
-                ) from exc
+                raise refusal(exc.status, exc.message) from exc
             except (aiohttp.ClientConnectorError, aiohttp.ClientHttpProxyError) as exc:
                 # No request reached the API server.
                 raise TransportStartError(f"cannot reach the API server: {exc}") from exc
         raise AssertionError("unreachable")
+
+
+def refusal(status: int, message: str) -> TransportStartError:
+    """Classify an exec upgrade the API server answered without switching (13).
+
+    Nothing started, so every refusal is free of effects. Rejected
+    credentials after the one refresh and denied access are terminal, as
+    is a pod or container that can no longer run sessions. Rate limits and
+    server errors may pass, so they stay retryable.
+    """
+    text = f"exec upgrade refused with HTTP {status}: {message}"
+    if status in (401, 403):
+        return TransportStartError(text, kind="authorization", retryable=False)
+    if status in (400, 404, 410):
+        return TransportStartError(text, kind="binding", retryable=False)
+    if status in (408, 429) or status >= 500:
+        return TransportStartError(text)
+    return TransportStartError(text, retryable=False)
 
 
 class _PodExecProcess(LauncherProcess):
@@ -258,4 +274,4 @@ def exit_status(raw: bytes) -> int:
     raise ExecStreamError(f"exec failed: {reason}: {status.get('message')}")
 
 
-__all__ = ["PROTOCOLS", "ExecStreamError", "PodExecTransport", "exit_status"]
+__all__ = ["PROTOCOLS", "ExecStreamError", "PodExecTransport", "exit_status", "refusal"]

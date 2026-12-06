@@ -14,7 +14,20 @@ import abc
 
 
 class TransportStartError(Exception):
-    """The launcher process was not started, so nothing reached it."""
+    """The launcher process was not started, so nothing reached it.
+
+    ``kind`` names the cause in the resulting ``TransportError``:
+    ``connect`` by default, ``authorization`` when the cluster rejects the
+    credentials after the transport's own refresh, or ``binding`` when the
+    target no longer accepts sessions. ``retryable`` is false when a fresh
+    attempt cannot help; the core then reports the failure without
+    retrying (DESIGN.md, section 13).
+    """
+
+    def __init__(self, message: str, *, kind: str = "connect", retryable: bool = True) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.retryable = retryable
 
 
 class LauncherProcess(abc.ABC):
@@ -65,5 +78,8 @@ class Transport(abc.ABC):
         """Start ``[launcher_path, "serve"]``.
 
         Raises ``TransportStartError`` when the process definitely did not
-        start; any other exception leaves that unknown.
+        start, and ``ConfigurationError`` when the configuration cannot
+        work; the core passes the latter on unchanged. Any other exception
+        leaves the start unknown. The core retries that as a transient
+        ``connect`` failure, which is safe because nothing has been sent.
         """

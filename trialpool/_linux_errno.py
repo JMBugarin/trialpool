@@ -160,10 +160,13 @@ def os_error(code: int, filename: str) -> OSError:
     entry = LINUX_ERRNO.get(code)
     message = linux_strerror(code)
     host = getattr(_errno, entry[0], None) if entry else None
-    if isinstance(host, int):
+    if isinstance(host, int) and host != _errno.ETIMEDOUT:
         return OSError(host, message, filename)
-    err = OSError(f"[Linux errno {code}] {message}: {filename!r}")
-    err.errno = code
+    # Python would turn ETIMEDOUT into TimeoutError, which Trialpool keeps
+    # for an operation's own deadline (DESIGN.md, 8). Setting the fields
+    # after construction keeps a plain OSError with the usual message.
+    err = OSError(message)
+    err.errno = host if isinstance(host, int) else code
     err.strerror = message
     err.filename = filename
     return err

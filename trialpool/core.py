@@ -33,7 +33,7 @@ from inspect_ai.util import (
 from trialpool import protocol as p
 from trialpool._linux_errno import linux_strerror, os_error
 from trialpool.errors import ConfigurationError, Phase, TransportError
-from trialpool.transport.base import LauncherProcess, Transport
+from trialpool.transport.base import LauncherProcess, Transport, TransportStartError
 
 log = logging.getLogger(__name__)
 
@@ -417,6 +417,14 @@ class _Session:
         try:
             with anyio.fail_after(self.core.settings.connect_timeout_s):
                 self.proc = await self.core.transport.start()
+        except ConfigurationError:
+            raise
+        except TransportStartError as exc:
+            # The transport classified a definite non-start (section 13).
+            self.abort = _HostAbort(
+                f"starting the launcher failed: {exc}", exc.kind, transient=exc.retryable
+            )
+            return
         except Exception as exc:
             reason = (
                 "timed out" if isinstance(exc, TimeoutError) else f"{type(exc).__name__}: {exc}"
@@ -706,14 +714,21 @@ class _Session:
             return _Verdict(
                 "the launcher rejected the bound instance", "instance_mismatch", fence=True
             )
-        # A consistent operation RESULT resolves an ambiguous request write.
-        if self.abort is not None and (self.abort.kind != "write_failed" or not dispatched):
-            if self.abort.kind == "instance_mismatch":
-                return _Verdict(self.abort.reason, "instance_mismatch", fence=True)
-            retry = self.abort.transient and r.effects == "none"
-            return _Verdict(
-                self.abort.reason, self.abort.kind, retry=retry, timeout=self.abort.timeout
-            )
+        abort = self.abort
+        if abort is not None and abort.kind == "write_failed" and dispatched:
+            # A consistent operation RESULT resolves the ambiguous write when
+            # the operation ended on its own. A deadline or cancellation may
+            # instead be the undelivered input's doing, so it stays an
+            # infrastructure failure, never the operation's outcome (13).
+            if r.status in ("timeout", "cancelled"):
+                return _Verdict(
+                    f"{abort.reason}; the operation then ended with {r.status}", "write_failed"
+                )
+        elif abort is not None:
+            if abort.kind == "instance_mismatch":
+                return _Verdict(abort.reason, "instance_mismatch", fence=True)
+            retry = abort.transient and r.effects == "none"
+            return _Verdict(abort.reason, abort.kind, retry=retry, timeout=abort.timeout)
         if r.status == "cancelled":
             return _Verdict("the launcher cancelled the operation", "launcher_cancelled")
         if kind in ("internal", "deadline") and r.effects == "none":
@@ -777,13 +792,35 @@ class SandboxCore:
 
     # --- shared machinery -----------------------------------------------------
 
-    def budget_ms(self, op: _Op) -> int:
-        """BUDGET_MS for an operation dispatched now (5.6)."""
+    def budget_ms(self, op: _Op, *, after_s: float = 0.0) -> int:
+        """BUDGET_MS for an operation dispatched now, or ``after_s`` from now (5.6)."""
         fragments = max(1, math.ceil((op.header_len + 64) / self._fragment_size))
-        budget_s = self.lifetime_deadline - time.monotonic() - RESERVE_S - FRAGMENT_S * fragments
+        remaining_s = self.lifetime_deadline - time.monotonic() - after_s
+        budget_s = remaining_s - RESERVE_S - FRAGMENT_S * fragments
         if op.file_bytes is not None:
             budget_s = min(budget_s, self.settings.file_timeout_s + math.ceil(op.file_bytes / _MiB))
-        return math.floor(budget_s * 1000)
+        # Clamp before flooring, so even an unbounded lifetime stays on the wire.
+        return math.floor(min(budget_s * 1000, p.MAX_DURATION_MS))
+
+    def _fits(self, op: _Op, *, after_s: float = 0.0) -> bool:
+        """Whether the remaining lifetime admits the operation (5.6, 13)."""
+        budget = self.budget_ms(op, after_s=after_s)
+        return budget > 0 and (op.timeout_ms is None or op.timeout_ms < budget)
+
+    def _check_lifetime(self, op: _Op, phase: Phase) -> None:
+        if self._fits(op):
+            return
+        if op.timeout_ms is None:
+            what = "this operation"
+        elif op.timeout_ms >= p.MAX_DURATION_MS:
+            what = "a timeout beyond the protocol limit"
+        else:
+            what = f"a {op.timeout_ms / 1000:g} s timeout"
+        raise TransportError(
+            f"the remaining sandbox lifetime cannot fit {what}",
+            phase=phase,
+            kind="lifetime_exceeded",
+        )
 
     async def fence(self, reason: str, kind: str, *, origin: _Session | None = None) -> None:
         """Mark the environment unhealthy, close its other sessions and retire it."""
@@ -828,16 +865,17 @@ class SandboxCore:
             raise TransportError(
                 "no launcher instance is bound to this environment", phase=phase, kind="unbound"
             )
+        # BUDGET_MS never exceeds the wire ceiling, so this rejects a timeout
+        # at the ceiling before the HEADER is encoded (5.6).
+        self._check_lifetime(op, phase)
         # Validate the request before any session; the size sets the budget.
         op.header_len = len(op.header(self.workdir, p.MAX_DURATION_MS))
-        if op.timeout_ms is not None and op.timeout_ms >= self.budget_ms(op):
-            raise TransportError(
-                f"the remaining sandbox lifetime cannot fit a {op.timeout_ms / 1000:g} s timeout",
-                phase=phase,
-                kind="lifetime_exceeded",
-            )
+        self._check_lifetime(op, phase)
         attempt = 0
         async with self.limiter:
+            # Waiting for a slot does not count against the command timeout,
+            # but the lifetime must still admit the operation (7.8).
+            self._check_lifetime(op, phase)
             while True:
                 self._check_fenced(phase)
                 session = _Session(self, op)
@@ -847,28 +885,35 @@ class SandboxCore:
                     await self.fence(
                         verdict.failure or "session lost", verdict.kind, origin=session
                     )
+                delay = RETRY_BACKOFF_S[attempt] if attempt < len(RETRY_BACKOFF_S) else 0.0
                 retry = (
                     verdict.retry
                     and not verdict.fence
                     and attempt < len(RETRY_BACKOFF_S)
                     and (op.timeout_retry or not verdict.timeout)
-                    and self.budget_ms(op) > 0
+                    and self._fits(op, after_s=delay)
                 )
-                if not retry:
-                    if verdict.failure is not None:
-                        log.warning(
-                            "trialpool %s failed (%s): %s%s",
-                            op.mode.op,
-                            verdict.kind,
-                            verdict.failure,
-                            session.diagnostics(),
-                        )
-                    return session, verdict
-                log.info(
-                    "retrying trialpool %s after %s: %s", op.mode.op, verdict.kind, verdict.failure
-                )
-                await anyio.sleep(RETRY_BACKOFF_S[attempt])
-                attempt += 1
+                if retry:
+                    log.info(
+                        "retrying trialpool %s after %s: %s",
+                        op.mode.op,
+                        verdict.kind,
+                        verdict.failure,
+                    )
+                    await anyio.sleep(delay)
+                    attempt += 1
+                    # Retries stay within the original deadline (13).
+                    if self._fits(op):
+                        continue
+                if verdict.failure is not None:
+                    log.warning(
+                        "trialpool %s failed (%s): %s%s",
+                        op.mode.op,
+                        verdict.kind,
+                        verdict.failure,
+                        session.diagnostics(),
+                    )
+                return session, verdict
 
     @staticmethod
     def _failed(session: _Session, verdict: _Verdict, phase: Phase) -> TransportError:
@@ -876,6 +921,8 @@ class SandboxCore:
             f"sandbox {session.op.mode.op} failed: {verdict.failure}{session.diagnostics()}",
             phase=phase,
             kind=verdict.kind,
+            # True only for a failure known to have had no effect (13).
+            retryable=verdict.retry and not verdict.fence,
         )
 
     # --- operations -------------------------------------------------------------
@@ -934,7 +981,13 @@ class SandboxCore:
         if timeout is not None:
             if not timeout > 0:
                 raise ValueError(f"timeout must be positive, got {timeout!r}")
-            timeout_ms = math.ceil(timeout * 1000)
+            # Beyond the wire ceiling the value is clamped to it, which
+            # _execute rejects as lifetime_exceeded (5.6).
+            timeout_ms = (
+                min(math.ceil(timeout * 1000), p.MAX_DURATION_MS)
+                if math.isfinite(timeout)
+                else p.MAX_DURATION_MS
+            )
         if input is None:
             stdin = b""
         elif isinstance(input, str):

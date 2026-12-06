@@ -12,6 +12,7 @@ holds exact-byte vectors that this module and the Go launcher both check.
 from __future__ import annotations
 
 import json
+import re
 import struct
 from dataclasses import dataclass
 from enum import IntEnum
@@ -492,6 +493,11 @@ def _ascii_name(value: str) -> bool:
     return value != "" and all("a" <= c <= "z" or "0" <= c <= "9" or c == "_" for c in value)
 
 
+#: JSON decoding pairs escaped surrogates; any left over are unpaired.
+#: Go's decoder turns them into U+FFFD, so this one does too (5.4).
+_SURROGATE: Final = re.compile("[\ud800-\udfff]")
+
+
 def decode_result(payload: bytes) -> Result:
     """Parse and validate a RESULT payload strictly (section 5.4).
 
@@ -580,7 +586,7 @@ def decode_result(payload: bytes) -> Result:
             groups=group_ids,
             no_new_privs=p["no_new_privs"],
             arch=_token(p["arch"], ("amd64", "arm64"), "probe.arch"),
-            release=p["release"],
+            release=_SURROGATE.sub("\ufffd", p["release"]),
         )
     if (probe is not None) != (op == "probe" and status == "ok"):
         raise ProtocolError(f"probe object with op {op!r} and status {status!r}")

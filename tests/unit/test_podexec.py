@@ -376,16 +376,32 @@ def test_exit_status(raw: bytes, expected: int | str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("refuse", "requests"), [([403], 1), ([404], 1), ([400], 1), ([401, 401], 2)]
+    ("refuse", "requests", "kind", "retryable"),
+    [
+        ([403], 1, "authorization", False),
+        ([401, 401], 2, "authorization", False),
+        ([404], 1, "binding", False),
+        ([400], 1, "binding", False),
+        ([405], 1, "connect", False),
+        ([429], 1, "connect", True),
+        ([500], 1, "connect", True),
+        ([503], 1, "connect", True),
+    ],
 )
 async def test_refused_upgrades_start_nothing(
-    kube: Kube, server: ExecServer, refuse: list[int], requests: int
+    kube: Kube,
+    server: ExecServer,
+    refuse: list[int],
+    requests: int,
+    kind: str,
+    retryable: bool,
 ) -> None:
     server.refuse = list(refuse)
     transport = await kube.transport(f"http://127.0.0.1:{server.port}")
-    with pytest.raises(TransportStartError, match=f"HTTP {refuse[-1]}"):
+    with pytest.raises(TransportStartError, match=f"HTTP {refuse[-1]}") as info:
         await transport.start()
     assert len(server.requests) == requests
+    assert (info.value.kind, info.value.retryable) == (kind, retryable)
 
 
 async def test_401_reloads_a_rotated_token_file(
@@ -470,8 +486,9 @@ async def test_failing_exec_plugin_starts_nothing(kube: Kube, tmp_path: Path) ->
     # The first credential has already expired, so the plugin runs again
     # before the upgrade, and fails.
     transport = await kube.transport("http://127.0.0.1:9", user)
-    with pytest.raises(TransportStartError, match="credentials"):
+    with pytest.raises(TransportStartError, match="credentials") as info:
         await transport.start()
+    assert (info.value.kind, info.value.retryable) == ("connect", True)
     # A plugin that fails while the context is resolved is a setup error.
     with pytest.raises(ConfigurationError, match="process returned 3"):
         await kube.transport("http://127.0.0.1:9", user)
@@ -483,8 +500,9 @@ async def test_unreachable_server_starts_nothing(kube: Kube) -> None:
     probe.close()
     await probe.wait_closed()
     transport = await kube.transport(f"http://127.0.0.1:{port}")
-    with pytest.raises(TransportStartError, match="cannot reach"):
+    with pytest.raises(TransportStartError, match="cannot reach") as info:
         await transport.start()
+    assert (info.value.kind, info.value.retryable) == ("connect", True)
 
 
 # --- flow control, keepalive and teardown ----------------------------------------
