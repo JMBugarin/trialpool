@@ -6,6 +6,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"path"
 	"regexp"
 	"strings"
 
@@ -53,8 +54,9 @@ func FromEnv(needContainer bool) (Config, error) {
 		return Config{}, fmt.Errorf("%s is not a container name", EnvContainerName)
 	}
 	for _, p := range []string{c.PodUIDFile, c.InstanceDir} {
-		if !strings.HasPrefix(p, "/") || strings.ContainsRune(p, 0) {
-			return Config{}, fmt.Errorf("settings paths must be absolute")
+		// A clean path is also what the instance mount check compares.
+		if !strings.HasPrefix(p, "/") || strings.ContainsRune(p, 0) || path.Clean(p) != p || p == "/" {
+			return Config{}, fmt.Errorf("settings paths must be clean absolute paths below /")
 		}
 	}
 	if s := os.Getenv(EnvExtraGIDs); s != "" {

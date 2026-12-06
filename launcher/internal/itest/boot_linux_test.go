@@ -203,3 +203,30 @@ func TestInstallScorer(t *testing.T) {
 		t.Fatal("non-root install succeeded")
 	}
 }
+
+// TestBootRefusesStateOnAMount spells a path on /dev, a mount in every
+// runtime, in ways a textual comparison would miss.
+func TestBootRefusesStateOnAMount(t *testing.T) {
+	const target = "/dev/tp-itest-instance"
+	via := filepath.Join(filepath.Dir(bootDir(t)), "via")
+	if err := os.Symlink("/dev", via); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{
+		target,
+		"/" + target,
+		"/./dev/tp-itest-instance",
+		"/dev/../dev/tp-itest-instance",
+		target + "/",
+		filepath.Join(via, "tp-itest-instance"),
+	} {
+		out, err := bootCmd(t, dir, "true").CombinedOutput()
+		if exitCode(err) != 1 {
+			t.Errorf("%q: exit %v, output %q", dir, err, out)
+		}
+		if _, err := os.Lstat(target); err == nil {
+			os.RemoveAll(target)
+			t.Errorf("%q: boot created its state on a mount", dir)
+		}
+	}
+}

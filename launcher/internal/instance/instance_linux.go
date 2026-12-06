@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -141,8 +142,14 @@ func Create(dir string) error {
 }
 
 // checkMounts refuses dir when it or an ancestor other than "/" is a mount
-// point.
+// point. Symbolic links in the ancestors are resolved first, because mkdir
+// follows them.
 func checkMounts(dir string) error {
+	parent, err := filepath.EvalSymlinks(filepath.Dir(dir))
+	if err != nil {
+		return fmt.Errorf("resolve the instance directory: %w", err)
+	}
+	dir = filepath.Join(parent, filepath.Base(dir))
 	f, err := os.Open("/proc/self/mountinfo")
 	if err != nil {
 		return fmt.Errorf("read mountinfo: %w", err)
