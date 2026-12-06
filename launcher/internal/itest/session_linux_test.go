@@ -260,3 +260,56 @@ func TestBindDeadline(t *testing.T) {
 		t.Fatalf("result %s", describe(r))
 	}
 }
+
+// TestStalledLookupMeetsTheSetupDeadline links a launcher whose identity
+// lookup takes 3 s against a 1 s setup budget. The launcher must answer at
+// the deadline, or at CANCEL, without READY and without starting stage 1,
+// and exit while the lookup is still running (section 5.6).
+func TestStalledLookupMeetsTheSetupDeadline(t *testing.T) {
+	slow := buildLauncher("launcher-slow-lookup",
+		"-X github.com/JMBugarin/trialpool/launcher/internal/serve.testSetupBudget=1s "+
+			"-X github.com/JMBugarin/trialpool/launcher/internal/serve.testLookupDelay=3s")
+	idle := func(t *testing.T, r *proto.Result, status, kind string) {
+		t.Helper()
+		gotKind := ""
+		if r.Error != nil {
+			gotKind = r.Error.Kind
+		}
+		if r.Status != status || gotKind != kind || r.Effects != proto.EffectsNone ||
+			r.Cleanup == nil || !r.Cleanup.Verified || r.Cleanup.Survivors == nil || *r.Cleanup.Survivors != 0 {
+			t.Fatalf("result %s", describe(r))
+		}
+	}
+	for _, user := range []string{"", "tpuser"} {
+		t.Run("deadline/"+map[bool]string{true: "default", false: "named"}[user == ""], func(t *testing.T) {
+			h := startServe(t, serveOpts{bin: slow})
+			inst := h.hello()
+			start := time.Now()
+			h.send(proto.FrameBind, bindPayload(proto.ModeExec, user, true, inst))
+			r := h.result(2500 * time.Millisecond)
+			if el := time.Since(start); el > 2*time.Second {
+				t.Fatalf("RESULT after %v against a 1 s setup budget", el)
+			}
+			idle(t, r, proto.StatusError, proto.KindDeadline)
+			if log := h.frameLog(); !bytes.Equal(log, []byte{proto.FrameHello, proto.FrameResult}) {
+				t.Fatalf("frames %x, want HELLO then RESULT", log)
+			}
+		})
+	}
+	t.Run("cancel", func(t *testing.T) {
+		h := startServe(t, serveOpts{bin: slow})
+		inst := h.hello()
+		h.send(proto.FrameBind, bindPayload(proto.ModeExec, "tpuser", true, inst))
+		time.Sleep(300 * time.Millisecond)
+		start := time.Now()
+		h.send(proto.FrameCancel, nil)
+		r := h.result(time.Second)
+		if el := time.Since(start); el > 500*time.Millisecond {
+			t.Fatalf("CANCEL answered after %v", el)
+		}
+		idle(t, r, proto.StatusCancelled, "")
+		if log := h.frameLog(); !bytes.Equal(log, []byte{proto.FrameHello, proto.FrameResult}) {
+			t.Fatalf("frames %x, want HELLO then RESULT", log)
+		}
+	})
+}

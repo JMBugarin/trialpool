@@ -39,6 +39,20 @@ const (
 	reqBudget    = 10 * time.Second // handing the operation to stage 1
 )
 
+// Test-build settings, empty in release builds. The integration tests link
+// a launcher with -X .../serve.testSetupBudget=1s and
+// -X .../serve.testLookupDelay=3s to show that a stalled identity lookup
+// cannot outlast the setup budget (section 5.6).
+var testSetupBudget, testLookupDelay string
+
+// setupBudget is the startup-to-READY budget.
+func setupBudget() time.Duration {
+	if d, err := time.ParseDuration(testSetupBudget); err == nil && d > 0 {
+		return d
+	}
+	return bindBudget
+}
+
 type frameEvent struct {
 	f   proto.Frame
 	err error
@@ -230,7 +244,9 @@ func (s *session) shutdown() {
 
 // run drives the session from HELLO to RESULT.
 func (s *session) run(inst [proto.InstanceLen]byte) int {
-	setup := time.NewTimer(bindBudget)
+	budget := setupBudget()
+	setupDeadline := time.Now().Add(budget)
+	setup := time.NewTimer(budget)
 	defer setup.Stop()
 
 	// BIND, or CANCEL instead of it.
@@ -279,7 +295,32 @@ func (s *session) run(inst [proto.InstanceLen]byte) int {
 		return s.finish(errorResult(s, proto.KindInstanceMismatch, proto.EffectsNone))
 	}
 
-	if r := s.startStage1(); r != nil {
+	// The lookup reads image files and can stall, so it runs aside while
+	// the setup budget, CANCEL and signals stay in force. A late answer
+	// finds nobody waiting: the session has already ended, without READY
+	// and without stage 1.
+	found := make(chan identity, 1)
+	go func() { found <- s.target() }()
+	var id identity
+	for waiting := true; waiting; {
+		select {
+		case id = <-found:
+			waiting = false
+		case ev := <-s.frames:
+			if r := s.preHeaderFrame(ev); r != nil {
+				return r()
+			}
+		case sig := <-s.sigs:
+			if isCancelSignal(sig) {
+				return s.finishIdle(s.result(proto.StatusCancelled, proto.EffectsNone), true)
+			}
+		case <-setup.C:
+			return s.finishIdle(errorResult(s, proto.KindDeadline, proto.EffectsNone), true)
+		case <-s.w.dead:
+			return s.finishIdle(errorResult(s, proto.KindInternal, proto.EffectsNone), true)
+		}
+	}
+	if r := s.startStage1(id, setupDeadline); r != nil {
 		return s.finish(r)
 	}
 
@@ -433,21 +474,34 @@ func (s *session) errorRecord(p []byte) (string, *proto.ErrorInfo) {
 	return rec.Kind, &proto.ErrorInfo{Kind: rec.Kind, Errno: rec.Errno, Syscall: rec.Syscall}
 }
 
-// target resolves BIND USER to the credentials stage 1 must have.
-func (s *session) target() (expect stagewire.Creds, cred *syscall.Credential, home *string, unsupported bool, err error) {
+// identity is BIND USER resolved to the credentials stage 1 must have.
+type identity struct {
+	expect      stagewire.Creds
+	cred        *syscall.Credential // nil when stage 0's credentials already match
+	home        *string             // the explicit account's HOME
+	unsupported bool
+	err         error
+}
+
+// target resolves BIND USER. It only reads files and the process's own
+// credentials, so the session can abandon it at the setup deadline.
+func (s *session) target() identity {
+	if d, err := time.ParseDuration(testLookupDelay); err == nil && d > 0 {
+		time.Sleep(d)
+	}
 	cur, err := sysx.CurrentCreds()
 	if err != nil {
-		return expect, nil, nil, false, err
+		return identity{err: err}
 	}
 	if s.bind.User == nil {
-		return cur, nil, nil, false, nil
+		return identity{expect: cur}
 	}
 	pw, err := os.Open("/etc/passwd")
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return expect, nil, nil, true, nil
+			return identity{unsupported: true}
 		}
-		return expect, nil, nil, false, err
+		return identity{err: err}
 	}
 	defer pw.Close()
 	var gr io.Reader
@@ -455,38 +509,41 @@ func (s *session) target() (expect stagewire.Creds, cred *syscall.Credential, ho
 		defer g.Close()
 		gr = g
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return expect, nil, nil, false, err
+		return identity{err: err}
 	}
 	id, err := users.Resolve(string(s.bind.User), pw, gr, s.cfg.ExtraGIDs)
 	if err != nil {
 		if errors.Is(err, users.ErrNoSuchUser) || errors.Is(err, users.ErrNoUIDEntry) {
-			return expect, nil, nil, true, nil
+			return identity{unsupported: true}
 		}
-		return expect, nil, nil, false, err
+		return identity{err: err}
 	}
-	expect = sysx.Uniform(id.UID, id.GID, id.Groups)
-	home = proto.Ptr(id.Home)
-	if !sysx.Equal(cur, expect) {
-		cred = &syscall.Credential{Uid: id.UID, Gid: id.GID, Groups: expect.Groups}
+	r := identity{expect: sysx.Uniform(id.UID, id.GID, id.Groups), home: proto.Ptr(id.Home)}
+	if !sysx.Equal(cur, r.expect) {
+		r.cred = &syscall.Credential{Uid: id.UID, Gid: id.GID, Groups: r.expect.Groups}
 	}
-	return expect, cred, home, false, nil
+	return r
 }
 
-// startStage1 resolves the identity, creates the pipes and starts stage 1.
-// It returns a RESULT when the session must end.
-func (s *session) startStage1() *proto.Result {
+// startStage1 creates the pipes and starts stage 1 with the resolved
+// identity. Handing it the binding is bounded by the setup deadline. It
+// returns a RESULT when the session must end.
+func (s *session) startStage1(id identity, setupDeadline time.Time) *proto.Result {
 	if forceFallback != "" {
 		s.diag.printf("launcher: test build: containment fallbacks forced (%s)", forceFallback)
 	}
-	expect, cred, home, unsupported, err := s.target()
-	if unsupported {
+	if testSetupBudget != "" || testLookupDelay != "" {
+		s.diag.printf("launcher: test build: setup budget %q, lookup delay %q", testSetupBudget, testLookupDelay)
+	}
+	if id.unsupported {
 		return errorResult(s, proto.KindUserNotSupported, proto.EffectsNone)
 	}
-	if err != nil {
-		s.diag.printf("launcher: resolve the user: %v", err)
+	if id.err != nil {
+		s.diag.printf("launcher: resolve the user: %v", id.err)
 		return errorResult(s, proto.KindInternal, proto.EffectsNone)
 	}
-	s.home = home
+	expect, cred := id.expect, id.cred
+	s.home = id.home
 
 	var child []int // stage 1's descriptors 0..5
 	var mine []int  // stage 0's ends, closed on failure
@@ -597,7 +654,11 @@ func (s *session) startStage1() *proto.Result {
 	go s.readRecords()
 
 	req := stagewire.BindRequest{Mode: s.mode, NoNewPrivs: s.bind.NoNewPrivs, Parent: os.Getpid(), Expect: expect}
-	_ = s.requestW.SetWriteDeadline(time.Now().Add(reqBudget))
+	reqDeadline := time.Now().Add(reqBudget)
+	if setupDeadline.Before(reqDeadline) {
+		reqDeadline = setupDeadline
+	}
+	_ = s.requestW.SetWriteDeadline(reqDeadline)
 	if err := stagewire.WriteJSON(s.requestW, stagewire.ReqBind, req); err != nil {
 		s.diag.printf("launcher: send the binding to stage 1: %v", err)
 		// Stage 1 is running; let the caller contain it.
