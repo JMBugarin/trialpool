@@ -445,7 +445,7 @@ rejected.
 | `effects` | `none` for a proven no-effect outcome, otherwise `possible`. A probe always uses `none` |
 | `error` | Null except for `error`; then exactly `kind`, `errno`, `syscall`. Kind is one of the tokens below; errno is a positive Linux errno or null; syscall is the nonempty ASCII name of the failed syscall or null |
 | `cleanup` | Null if containment was not attempted. Otherwise exactly `verified` (boolean) and `survivors` (nonnegative integer, or null when unknown). A verified result requires zero survivors. Required for `timeout` and `cancelled`, including a pre-header cancellation (verified, zero) |
-| `probe` | Null except for a successful probe. Exactly `uid`, `gid` (effective u32), `groups` (sorted unique u32 array of non-null integers that includes `gid`, the effective group set), `no_new_privs` (boolean), `arch` (`amd64` or `arm64`) and `release` (kernel release, diagnostic only, UTF-8 with replacement) |
+| `probe` | Null except for a successful probe. Exactly `uid`, `gid` (effective u32), `groups` (sorted unique u32 array of non-null integers that includes `gid`, the effective group set), `no_new_privs` (boolean), `arch` (`amd64` or `arm64`) and `release` (kernel release, diagnostic only, UTF-8 with replacement; both decoders turn an unpaired escaped surrogate into U+FFFD, and the shared vectors pin the decoded value) |
 
 Known kinds are `badheader`, `protocol`, `instance_mismatch`,
 `usernotsupported`, `cwd`, `notfound`, `noexec`, `exec`, `file`,
@@ -537,7 +537,11 @@ rather than attempting to splice or replay a frame.
   BIND/READY budget on startup and a fresh 30 s HEADER budget after READY.
   The host allows at most 30 s for each corresponding protocol phase.
   Expiry closes a partial request without starting an operation. The
-  launcher must supervise setup even if a lookup or stage-1 setup stalls.
+  launcher must supervise setup even if a lookup or stage-1 setup stalls:
+  stage 0 resolves the identity aside while the setup budget, CANCEL and
+  signals stay in force, and bounds handing the binding to stage 1 by the
+  same deadline. A late lookup finds the session ended, without READY or
+  stage 1.
 - The host derives BUDGET_MS from the remaining claim lifetime (for all
   modes) and, for files, the smaller of that and `file_timeout_s` plus
   1 s per rounded-up MiB (write contents for write, LIMIT for read). Use a
@@ -547,6 +551,8 @@ rather than attempting to splice or replay a frame.
   command timeout up to integer milliseconds. Exec's explicit command
   deadline must fit strictly inside BUDGET_MS; reject an incompatible
   timeout before dispatch with `TransportError` kind `lifetime_exceeded`.
+  That includes a timeout at or above the wire limit (`MAX_DURATION_MS`,
+  or infinity), which is rejected before the HEADER is encoded.
   BUDGET_MS reserves 2 s per HEADER fragment. A silent exec
   without a timeout may live until the hard budget. Silence by itself
   during execution is no proof of failure.
@@ -842,11 +848,15 @@ opens the caller's path.
 | Other file errno (including ENXIO, ENOSPC and EROFS) | `OSError(errno, strerror, path)` |
 | `toolarge` | `OutputLimitExceededError(MAX_READ_FILE_SIZE_STR, None)` |
 | `usernotsupported` | `SandboxUserUnsupportedError` |
+| ETIMEDOUT from a file syscall | Plain `OSError(errno, strerror, path)`, never `TimeoutError` |
 | File deadline and verified cleanup | `TimeoutError` |
 | Launcher, protocol, binding, or containment failure | `TransportError` |
 
 Use `OSError(errno, strerror, path)` for errno mappings, preserving the
-original caller path and Python's resulting subclass. Map the Linux errno
+original caller path and Python's resulting subclass. The one exception
+is ETIMEDOUT: Python would make it `TimeoutError`, which only the file
+deadline raises, so it stays a plain `OSError` with the same errno,
+message and path. Map the Linux errno
 to the host's by symbolic name (ELOOP is 40 on Linux and 62 on macOS), so
 the subclass is right on any driver host; a name the host lacks gives a
 plain `OSError` with the Linux number and message.
@@ -880,9 +890,15 @@ Implementation (`trialpool/transport/podexec.py`, `trialpool/kube.py`):
   that fails while the context is resolved is a `ConfigurationError`.
 - A refusal before the upgrade (any HTTP status other than 101), an
   unreachable server or proxy, and a credential failure raise
-  `TransportStartError`: nothing reached the container. A failure after
-  the server switched protocols, including a subprotocol that was not
-  offered, leaves the start unknown.
+  `TransportStartError`: nothing reached the container. The error is
+  typed for section 13. A 401 after the one refresh and a 403 are
+  terminal `authorization` failures; 400, 404 and 410 are terminal
+  `binding` failures, because the pod or container can no longer run
+  sessions; 408, 429 and 5xx are retryable `connect` failures; any other
+  status is a terminal `connect` failure. An unreachable server or proxy
+  and a credential failure are retryable `connect` failures. A failure
+  after the server switched protocols, including a subprotocol that was
+  not offered, leaves the start unknown.
 - One websocket message carries one host fragment on channel 0. Empty
   messages on channels 1 to 3 announce the channels and are ignored. Text
   messages, other channels, an empty message and a status larger than
@@ -1393,10 +1409,10 @@ attempt/claims; it never resumes the old command. Respect
 | Claim POST definite 400, 403 or 422; missing template; InvalidMetadata | `ConfigurationError`, roll back owned claims |
 | Bind timeout, router readiness failure, strict pool miss | Bind-phase `InfraError` or `PoolMissError`, roll back |
 | Invalid configured user or launcher setup | `SandboxUserUnsupportedError` or probe-phase infrastructure/configuration error as appropriate, roll back |
-| Definite pre-dispatch transient failure, or proof that no full valid HEADER could reach the launcher | Retry up to twice, after 0.5 s and 1 s, using a fresh, verified session within the original deadline. Applies to all modes. `timeout_retry=False` suppresses retries of connect and response timeouts |
+| Definite pre-dispatch transient failure, or proof that no full valid HEADER could reach the launcher | Retry up to twice, after 0.5 s and 1 s, using a fresh, verified session within the original deadline: a retry needs the remaining lifetime to admit the operation after its delay, and that is checked again before the transport opens, as it is after waiting for a concurrency slot. Applies to all modes. `timeout_retry=False` suppresses retries of connect and response timeouts |
 | Valid RESULT proving no effects | Follow its typed outcome. Retry a transient infrastructure error only if the binding remains valid and containment is verified where applicable |
-| Complete, consistent operation RESULT with concurrent input write failure or lost acknowledgement | Honor the RESULT after checking for contradictory bytes, a nonzero launcher status, and unverified cleanup |
-| Ordinary authorization denial | Terminal after the one pre-dispatch credential refresh where defined. No auth replay after possible effects |
+| Complete, consistent operation RESULT with concurrent input write failure or lost acknowledgement | Honor the RESULT after checking for contradictory bytes, a nonzero launcher status, and unverified cleanup. After a failed input write, honor only an outcome the operation reached on its own (exit, signal, success, or a typed setup or file error). A `timeout` or `cancelled` RESULT may be the undelivered input's doing, so it becomes `TransportError` kind `write_failed`, not retryable; unverified cleanup still fences as `containment_unverified` |
+| Ordinary authorization denial | Terminal after the one pre-dispatch credential refresh where defined. No auth replay after possible effects. A transport reports it as `TransportStartError(kind="authorization", retryable=False)` |
 | Possibly dispatched request without definitive RESULT, including Unavailable, broken header acknowledgement or session loss | No replay or truncation rewrite. Retire under 7.6 and raise `TransportError` |
 | Valid exec timeout with verified cleanup | `SandboxTimeoutError(reason="command")` |
 | No response, transport deadline, budget exhaustion or unverified cleanup | Infrastructure `TransportError`; missing response does not represent a command timeout |
@@ -1412,12 +1428,21 @@ writes can have partial effects, so the same rule applies to both.
 Disable transport-level replays. Use `TransportError` (also Inspect's
 `SandboxUnavailableError`) for unavailable machinery, with
 `retryable=false` unless explicit no-effect evidence applies. Its `kind`
-names the cause: `connect`, `no_response`, `write_failed`,
-`session_lost`, `protocol`, `integrity`, `containment_unverified`,
-`instance_mismatch`, `binding`, `unbound`, `lifetime_exceeded`,
-`launcher_<error kind>`, or `fenced` for a session closed by another
-session's fence. Later calls on a fenced environment repeat the fencing
-kind.
+names the cause: `connect`, `authorization`, `no_response`,
+`write_failed`, `session_lost`, `protocol`, `integrity`,
+`containment_unverified`, `instance_mismatch`, `binding`, `unbound`,
+`lifetime_exceeded`, `launcher_<error kind>`, or `fenced` for a session
+closed by another session's fence. Later calls on a fenced environment
+repeat the fencing kind.
+
+`Transport.start()` reports a definite non-start as
+`TransportStartError` with a `kind` (`connect` by default,
+`authorization` or `binding`) and `retryable`. The core retries only a
+retryable one and keeps its kind. A `ConfigurationError` from `start()`
+passes through unchanged. Any other exception leaves the start unknown;
+since nothing was sent, the core retries it as a transient `connect`
+failure. A `TransportError` from an operation has `retryable=true` only
+when the failure is proven free of effects.
 
 ## 14. Isolation
 
@@ -1690,7 +1715,11 @@ Implemented so far:
   reads. It also checks fragment size limits, HELLO timeouts without
   CANCEL, retries, contradictory RESULTs, partial-HEADER cancellation,
   cancellation during a stalled write, input stopping on a protocol
-  violation or host deadline, bounded binding checks, and fencing.
+  violation or host deadline, bounded binding checks, and fencing. It
+  covers typed start failures (kind, retry flag, `ConfigurationError`
+  passed through), lifetime checks before each retry and after a slot
+  wait, timeouts beyond the wire limit, a file ETIMEDOUT that stays a
+  plain `OSError`, and deadlines or cancellations after undelivered input.
 - `tests/contract` (`TRIALPOOL_CONTRACT=1`) runs Inspect's unchanged
   self-check against the real launcher through
   `docker exec -i CONTAINER /.trialpool/launcher serve`. Containers start
@@ -1709,20 +1738,34 @@ Implemented so far:
   fencing, restarts (section 4), cancellation containment, TERM-ignoring
   timeouts, 24 concurrent sessions, output tails, retries and session
   loss. CI runs them on amd64 and arm64 under runc and runsc
-  (`TRIALPOOL_CONTRACT_RUNTIME`).
+  (`TRIALPOOL_CONTRACT_RUNTIME`). Each pytest process labels its
+  containers with its own run ID and removes only those, so suites for
+  both runtimes can share one Docker daemon.
 - `tests/unit/test_podexec.py` runs the pod-exec transport against a local
   exec endpoint: the request URL and subprotocols, v4 and v5 end of input,
-  split and announced channel messages, every status form, refusals, 401
-  refresh for token files and exec plugins, unreachable servers, bounded
-  read-ahead, keepalive, prompt teardown, and whole operations through the
-  session core with the scripted launcher behind the endpoint.
+  split and announced channel messages, every status form, typed
+  refusals, 401 refresh for token files and exec plugins, unreachable
+  servers, bounded read-ahead, keepalive, prompt teardown, and whole
+  operations through the session core with the scripted launcher behind
+  the endpoint.
+- `tests/e2e` (`TRIALPOOL_E2E=1`, `TRIALPOOL_E2E_KUBECONFIG`) runs on the
+  kind cluster from `dev/kind-up.sh`: kind, the node image, the
+  agent-sandbox manifest (sha256-checked) and the controller (by digest)
+  are pinned. Sandboxes are created from pod templates wired by
+  `trialpool/template.py`, with the launcher installed by its init
+  container. Inspect's unchanged self-check runs over the pod-exec
+  transport in the contract suite's three configurations. Each run labels
+  its Sandboxes with its own run ID and deletes only those.
 - `dev/launcher-itest.sh` runs the Go unit and Linux integration suites as
   root in a throwaway container, under runc, runsc and the race detector.
   It mounts the repository read-only for the shared vectors. The
   integration tests also build a launcher linked with
   `-X .../serve.forceFallback=pidfd,children`, which forces the
   non-pidfd and direct-child containment paths; release builds leave it
-  empty. gVisor comes from its release apt channel, and CI logs
+  empty. Another links `-X .../serve.testSetupBudget=1s` and
+  `-X .../serve.testLookupDelay=3s` to show that a stalled identity
+  lookup still ends at the setup deadline or at CANCEL, without READY.
+  gVisor comes from its release apt channel, and CI logs
   `runsc --version`.
 
 | Planned test | Assertion |
@@ -1806,13 +1849,7 @@ Fix flaky tests before treating them as gate evidence.
 
 | Gate | Open work |
 | --- | --- |
-| `TP-G3-warmpool` | Give a file syscall's `ETIMEDOUT` and file budget expiry distinct exception types (8). |
-| `TP-G3-warmpool` | Give each contract test run ownership of its container cleanup (17). |
-| `TP-G3-warmpool` | Make the Python and Go RESULT decoders agree on unpaired surrogates in `probe.release` (5.4). |
-| `TP-G3-warmpool` | Return `lifetime_exceeded` for command timeouts above the wire limit (5.6). |
-| `TP-G3-warmpool` | Preserve terminal typed authorization failures from `Transport.start()` (13). |
-| `TP-G3-warmpool` | Enforce the BIND phase deadline during identity lookup and stage-1 startup (5.6). |
-| `TP-G3-warmpool` | Check remaining lifetime before each transport start, including after slot waits and retry backoff (7.8, 13). |
+| `TP-G3-warmpool` | Claims, holder Leases, binding, rollback and GC (12); the provider (12.9); warm-pool evidence and sample injection (11); the router transport and its manifests, with `appProtocol: kubernetes.io/h2c` on the Gateway backend port (10); deploy manifests and the kind CI job; Inspect's self-check over both transports through the provider, including unsupported-user and file-error cases. |
 | `trialpool connect` | Host side of connect mode (PTY bytes, RESIZE, the CLI session) over both transports. The launcher side exists; the host core implements exec, read, write and probe. |
 | Telemetry/benchmark | Implement and verify the durable attempt journal and timing/denominator instrumentation (15), including driver crash and disabled sample log. |
 | Phase 2 benchmarks | Freeze `benchmarks/PROTOCOL.md` before cloud spend with per-arm timing, verified Kueue/gVisor/Spot placement, explicit baseline and speedup, intentional cold mode, CI and teardown controls, and time/cost denominators for misses and interrupted runs (16). |
