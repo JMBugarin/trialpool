@@ -17,7 +17,7 @@ import re
 
 import aiohttp
 
-from trialpool.kube import KubeAccess, RedirectRefused
+from trialpool.kube import CredentialError, Credentials, KubeAccess, RedirectRefused
 from trialpool.transport.base import LauncherProcess, Transport, TransportStartError
 
 PROTOCOLS = ("v5.channel.k8s.io", "v4.channel.k8s.io")
@@ -31,11 +31,12 @@ HEARTBEAT_S = 30.0
 CLOSE_S = 1.0
 #: Output queued ahead of the session core. A message that would take the
 #: queue past this waits, unread from the socket, until the core catches up,
-#: so at most one more message is held in memory while the queue is full.
+#: so at most one more message is held in memory while the queue is full;
+#: its payload is copied only when it joins the queue.
 BUFFER_BYTES = 4 * 1024 * 1024
 #: The largest websocket message accepted.
 MAX_MESSAGE_BYTES = 4 * 1024 * 1024
-#: The largest status message accepted on channel 3.
+#: The status on channel 3 is kept apart from the output queue, up to this.
 STATUS_BYTES = 64 * 1024
 
 _EXIT_CODE = re.compile(r"[1-9][0-9]{0,9}")
@@ -84,22 +85,22 @@ class PodExecTransport(Transport):
 
     async def _upgrade(self) -> aiohttp.ClientWebSocketResponse:
         kube = self._kube
+        credentials: Credentials | None = None
         for attempt in (1, 2):
-            headers = {}
             try:
-                await kube.refresh(force=attempt == 2)
-                authorization = await kube.authorization()
-                ssl = kube.ssl_context()
-            except Exception as exc:
+                # The second attempt follows a 401 and gets the replacement.
+                credentials = await kube.credentials(refused=credentials)
+            except CredentialError as exc:
                 raise TransportStartError(f"cannot load cluster credentials: {exc}") from exc
-            if authorization is not None:
-                headers["Authorization"] = authorization
+            headers = {}
+            if credentials.authorization is not None:
+                headers["Authorization"] = credentials.authorization
             try:
                 return await kube.http.ws_connect(
                     self.url,
                     protocols=PROTOCOLS,
                     headers=headers,
-                    ssl=ssl,
+                    ssl=credentials.ssl,
                     server_hostname=kube.tls_server_name,
                     proxy=kube.proxy,
                     heartbeat=HEARTBEAT_S,
@@ -120,9 +121,23 @@ class PodExecTransport(Transport):
                 raise refusal(exc.status, f"redirect to {exc.location!r}") from exc
             except aiohttp.ClientHttpProxyError as exc:
                 raise proxy_refusal(exc.status, exc.message) from exc
+            except aiohttp.ClientConnectorCertificateError as exc:
+                # The server's certificate failed verification: nothing was
+                # sent, and repeating meets the same certificate.
+                raise TransportStartError(
+                    f"the API server's certificate is not trusted: {exc}", retryable=False
+                ) from exc
             except aiohttp.ClientConnectorError as exc:
                 # No request reached the API server.
                 raise TransportStartError(f"cannot reach the API server: {exc}") from exc
+            except (aiohttp.ClientError, OSError) as exc:
+                # The request was sent and no HTTP status came back (the
+                # connection ended, or the answer was not HTTP): the server
+                # may have started the launcher, which then ends at its BIND
+                # deadline, so the start is unknown (section 13).
+                raise ExecStreamError(
+                    f"the exec upgrade got no answer: {type(exc).__name__}: {exc}"
+                ) from exc
         raise AssertionError("unreachable")
 
 
@@ -175,19 +190,22 @@ class _PodExecProcess(LauncherProcess):
     async def _read(self) -> None:
         try:
             while self._fault is None:
-                msg = await self._ws.receive()
-                if msg.type in (
+                kind, data, _ = await self._ws.receive()
+                if kind in (
                     aiohttp.WSMsgType.CLOSE,
                     aiohttp.WSMsgType.CLOSING,
                     aiohttp.WSMsgType.CLOSED,
                 ):
                     return
-                if msg.type is aiohttp.WSMsgType.ERROR:
-                    self._fault = f"exec stream failed: {msg.data}"
-                elif msg.type is not aiohttp.WSMsgType.BINARY:
-                    self._fault = f"unexpected {msg.type.name} message on the exec stream"
+                if kind is aiohttp.WSMsgType.ERROR:
+                    self._fault = f"exec stream failed: {data}"
+                elif kind is not aiohttp.WSMsgType.BINARY:
+                    self._fault = f"unexpected {kind.name} message on the exec stream"
                 else:
-                    await self._route(msg.data)
+                    await self._route(data)
+                # Drop the message before waiting for the next one, so only
+                # the queued copy of its payload stays in memory.
+                del data
         except Exception as exc:
             self._fault = f"reading the exec stream failed: {type(exc).__name__}: {exc}"
         finally:
@@ -198,22 +216,25 @@ class _PodExecProcess(LauncherProcess):
         if not data:
             self._fault = "empty message on the exec stream"
             return
-        channel, payload = data[0], data[1:]
+        channel, size = data[0], len(data) - 1
         if channel == STATUS:
-            self._status += payload
-            if len(self._status) > STATUS_BYTES:
+            if len(self._status) + size > STATUS_BYTES:
                 self._fault = "the exec status is too large"
+                return
+            self._status += memoryview(data)[1:]
             return
         if channel not in (STDOUT, STDERR):
             self._fault = f"message on unexpected exec channel {channel}"
             return
-        if not payload:
+        if not size:
             return  # servers announce channels with empty messages
-        while self._buffered and self._buffered + len(payload) > BUFFER_BYTES:
+        while self._buffered and self._buffered + size > BUFFER_BYTES:
             self._space.clear()
             await self._space.wait()
-        (self._stdout if channel == STDOUT else self._stderr).put_nowait(payload)
-        self._buffered += len(payload)
+        # The payload is copied only now: while the message waits, the
+        # message itself is the one copy held.
+        (self._stdout if channel == STDOUT else self._stderr).put_nowait(data[1:])
+        self._buffered += size
 
     async def _next(self, queue: asyncio.Queue[bytes]) -> bytes:
         chunk = await queue.get()

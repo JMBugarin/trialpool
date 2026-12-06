@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from tests.contract.docker_launcher import RUN_LABEL, build_launcher, docker
-from tests.strict_skips import guard
+from tests.strict_skips import Allowed, guard
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
@@ -29,7 +29,11 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
 # Only upstream's root-read case may skip.
 pytest_runtest_makereport, pytest_make_collect_report = guard(
     "TRIALPOOL_CONTRACT",
-    {"tests/contract/test_self_check.py::test_read_file_not_allowed[debian-root]"},
+    {
+        "tests/contract/test_self_check.py::test_read_file_not_allowed[debian-root]": Allowed(
+            "setup", "root can read files without read bits"
+        )
+    },
 )
 
 

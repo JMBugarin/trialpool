@@ -540,20 +540,32 @@ rather than attempting to splice or replay a frame.
 ### 5.6 Deadlines and probe
 
 - Host connection/HELLO uses `connect_timeout_s`; launcher starts a 30 s
-  BIND/READY budget on startup and a fresh 30 s HEADER budget after READY.
-  The host allows at most 30 s for each corresponding protocol phase.
-  Expiry closes a partial request without starting an operation. The
-  launcher must supervise setup even if a lookup or stage-1 setup stalls:
-  stage 0 resolves the identity aside while the setup budget, CANCEL and
-  signals stay in force, and bounds handing the binding to stage 1 by the
-  same deadline. A late lookup finds the session ended, without READY or
-  stage 1. A select with several ready cases takes any of them, so the
-  lookup answer or stage 1's verification can be taken while the deadline
-  or a CANCEL is also ready. Stage 0 therefore checks again immediately
-  before it creates stage 1 and before READY: a pending CANCEL,
-  cancelling signal or out-of-order frame ends the session first, then a
-  setup deadline that has passed by the clock. Neither transition happens
-  after the setup budget has expired.
+  BIND/READY budget on startup and a fresh 30 s HEADER budget when it
+  queues READY. The host allows at most 30 s for each corresponding
+  protocol phase. Expiry closes a partial request without starting an
+  operation. The launcher must supervise setup even if a lookup or
+  stage-1 setup stalls: stage 0 resolves the identity aside while the
+  setup budget, CANCEL and signals stay in force, and bounds handing the
+  binding to stage 1 by the same deadline. A late lookup finds the
+  session ended, without READY or stage 1. A select with several ready
+  cases takes any of them, so the lookup answer or stage 1's verification
+  can be taken while the deadline or a CANCEL is also ready. Stage 0
+  therefore checks at each setup step: when the lookup answers (so
+  termination and the deadline also come before an identity error), after
+  stage 1's pipes and terminal are prepared and immediately before the
+  spawn call, and before it queues READY. A pending CANCEL, cancelling
+  signal or out-of-order frame ends the session first, then a setup
+  deadline that has passed by the clock. A refusal at the spawn closes
+  the prepared descriptors. Stage 1 exists once the spawn call is made;
+  nothing else runs between the last check and that call.
+- READY is committed when stage 0's writer starts writing it. The writer
+  starts it only before the setup deadline and drops it unwritten at or
+  after it. Until it starts, READY can be withdrawn: at the setup
+  deadline stage 0 withdraws an unstarted READY and ends the session with
+  `deadline` (a pending CANCEL, signal or frame first), and a session
+  that ends for any other reason before READY starts never sends it. The
+  host then reads HELLO followed directly by RESULT. Neither transition
+  happens after the setup budget has expired.
 - The host derives BUDGET_MS from the remaining claim lifetime (for all
   modes) and, for files, the smaller of that and `file_timeout_s` plus
   1 s per rounded-up MiB (write contents for write, LIMIT for read). Use a
@@ -881,12 +893,13 @@ plain `OSError` with the Linux number and message.
 
 Open an aiohttp websocket with
 `protocols=("v5.channel.k8s.io", "v4.channel.k8s.io")`; validate the
-selected protocol before sending anything. Refresh kubeconfig credentials
-(including exec plugin credentials) before each upgrade. Use the
-kubeconfig CA, client certificate, certificate verification and
-`tls-server-name` settings. An HTTP 401 permits one refreshed upgrade.
-Redirects are never followed, including on the upgrade, where aiohttp
-offers no option to stop them.
+selected protocol before sending anything. Take the kubeconfig
+credentials (including exec plugin credentials) afresh before each
+upgrade, as described below. Use the kubeconfig CA, client certificate,
+certificate verification and `tls-server-name` settings. An HTTP 401
+permits one upgrade with replaced credentials. Redirects are never
+followed, including on the upgrade, where aiohttp offers no option to
+stop them.
 
 The proxy is the cluster's `proxy-url`, otherwise `HTTPS_PROXY` or
 `HTTP_PROXY` (upper case first) for the server's scheme, unless
@@ -894,11 +907,24 @@ The proxy is the cluster's `proxy-url`, otherwise `HTTPS_PROXY` or
 decides: `*`, IP addresses, CIDR ranges and domain suffixes (a leading
 `.` or `*.` matches subdomains only), each with an optional port.
 `localhost` and loopback addresses are never proxied, and a value without
-a scheme means `http://`. Only `http://` proxies are supported: aiohttp
+a scheme means `http://`. Go refuses `HTTP_PROXY` for an `http://` server
+when `REQUEST_METHOD` is set (a CGI environment), even if `NO_PROXY`
+would exempt it; Trialpool raises `ConfigurationError` there.
+`tests/vectors/proxy_env.json` records what Go 1.27.4's
+`http.ProxyFromEnvironment` answers for 69 environments; the launcher
+suite checks the file against Go and the unit suite checks Trialpool
+against the file. One difference is deliberate: a proxy variable that
+does not parse as a URL is a `ConfigurationError`, where Go would ignore
+it and connect directly. Only `http://` proxies are supported: aiohttp
 would apply the cluster's CA, client certificate and verification
 settings to an `https://` proxy connection as well, so an `https://` or
-`socks5://` proxy is a `ConfigurationError`. aiohttp's own proxy and
-netrc lookups are off.
+`socks5://` proxy is a `ConfigurationError`. A plain `http://` API
+server is reached only directly. Through a proxy, aiohttp would send
+the request, credentials included, to the proxy itself instead of a
+tunnel, so an `http://` server that gets a proxy is a
+`ConfigurationError`; exempt it with `NO_PROXY` or use `https://`.
+Messages name a proxy by scheme, host and port only, never its user,
+password, path or query. aiohttp's own proxy and netrc lookups are off.
 
 Send the verified container name and `stdin=true&stdout=true&stderr=true&tty=false`.
 Encode `launcher_path` and `serve` as two separate `command` query values.
@@ -914,13 +940,52 @@ nor v5 needs a remote half-close. No port-forward or daemon is used.
 
 Implementation (`trialpool/transport/podexec.py`, `trialpool/kube.py`):
 
-- The kubeconfig context is resolved once. Before each upgrade the
-  credentials are reloaded (a token file is read again; an exec plugin runs
-  again when its credential has expired, and a 401 discards it). A plugin
-  that exits 0 with neither a token nor a client certificate and key has
-  failed. The credential it was meant to replace is discarded before it
-  runs, so a failed reload never sends the old one. A plugin that fails
-  while the context is resolved is a `ConfigurationError`.
+- The kubeconfig context is resolved once (`KUBECONFIG`, a list of files,
+  then `~/.kube/config`), and its credentials are loaded then, so a
+  broken plugin, token file or key is a `ConfigurationError`. Each request
+  takes one snapshot: the `Authorization` value and the TLS settings,
+  client certificate included, published together, so a request never
+  pairs a new token with an old certificate or the reverse. Connections
+  are pooled per TLS settings. Static credentials are read again for
+  each request (a token file rotates; surrounding whitespace is dropped).
+  A token must be visible ASCII, which a header can carry, and an
+  encrypted client key is refused, since no password prompt is possible.
+- Exec plugins run as client-go runs them, with these rules. The entry
+  is validated when the context is resolved: `apiVersion`
+  `client.authentication.k8s.io/v1` or `v1beta1`, a command, string
+  `args`, name and value `env` entries, `installHint` and
+  `provideClusterInfo`. A relative command that contains `/` is resolved
+  against the directory of the kubeconfig file that defines it. A plugin
+  never gets a terminal: standard input is empty, `spec.interactive` is
+  false and it runs in a session of its own, so `interactiveMode: Always`
+  is a `ConfigurationError`. `KUBERNETES_EXEC_INFO` carries the
+  ExecCredential spec, with `spec.cluster` when `provideClusterInfo` is
+  set: the server, `tls-server-name`, `insecure-skip-tls-verify`, the CA
+  as `certificate-authority-data`, `proxy-url`, `disable-compression` and
+  the `client.authentication.k8s.io/exec` extension as `config`. A run
+  may take 120 s and write 1 MiB; the error keeps the last 4 KiB of
+  standard error and the install hint when the command is missing. At
+  the time limit, or when the access closes, a plugin still running is
+  killed with its whole session.
+- The answer must be an ExecCredential of the requested `apiVersion`
+  with a `status` object holding a token, a client certificate and key,
+  or both. A certificate needs its key and the reverse, and a certificate
+  needs an `https://` server. `expirationTimestamp` must be RFC 3339. An
+  exec credential of any type is reused until its expiry passes, and one
+  without an expiry until the server answers 401 to the snapshot that
+  carried it. Concurrent refusals share one run, a run outlives a caller
+  that stops waiting, and a refusal of a snapshot that a newer one has
+  already replaced needs no run. The snapshot a run replaces is never
+  handed out again, even if the run fails, so a failed run sends nothing.
+- A kubeconfig user that combines an exec plugin with a token, token
+  file, client certificate or key, basic credentials or an auth provider
+  is a `ConfigurationError`: kubectl would use those and the Python
+  client the plugin. Impersonation (`as`, `as-uid`, `as-groups`,
+  `as-user-extra`) is refused as well.
+- The HTTP session never sends a request a second time by itself. aiohttp
+  repeats GET, PUT and DELETE once when the connection closes before an
+  answer, which would start a second launcher or turn a stored write
+  into a conflict; that retry is off.
 - A refusal before the upgrade (any HTTP status other than 101), an
   unreachable server or proxy, and a credential failure raise
   `TransportStartError`: nothing reached the container. The error is
@@ -929,13 +994,16 @@ Implementation (`trialpool/transport/podexec.py`, `trialpool/kube.py`):
   `binding` failures, because the pod or container can no longer run
   sessions; 408, 429 and 5xx are retryable `connect` failures; any other
   status is a terminal `connect` failure. An unreachable server or proxy
-  and a credential failure are retryable `connect` failures. A redirect
+  and a credential failure are retryable `connect` failures; a server
+  certificate that does not verify is a terminal one. A redirect
   is refused before a second request and classified by its status, as a
   terminal `connect` failure. A proxy that answers the CONNECT request
   with an error is a `connect` failure: retryable for 408, 429 and 5xx,
-  terminal otherwise, 407 included. A failure
-  after the server switched protocols, including a subprotocol that was
-  not offered, leaves the start unknown.
+  terminal otherwise, 407 included. Once the request may have been
+  sent, a connection that ends without a status line, or any other
+  client failure, leaves the start unknown (section 13), as does a
+  failure after the server switched protocols, including a subprotocol
+  that was not offered.
 - One websocket message carries one host fragment on channel 0. Empty
   messages on channels 1 to 3 announce the channels and are ignored. Text
   messages, other channels, an empty message, a message of 4 MiB or more
@@ -947,7 +1015,10 @@ Implementation (`trialpool/transport/podexec.py`, `trialpool/kube.py`):
 - Output read ahead of the session core is bounded. The queues hold at
   most 4 MiB; a message that would take them past it waits unread until
   the core catches up, so at most one more message, under 4 MiB, is held,
-  apart from aiohttp's and the socket's buffers.
+  apart from aiohttp's and the socket's buffers. A waiting message is
+  held once: its payload is copied out only when it is queued, and the
+  message is released then. Channel 3 has its own 64 KiB allowance,
+  checked before a message is kept.
 - Silent sessions send a websocket ping after 30 s without traffic; no pong
   within 15 s ends the stream. `abort()` waits at most 1 s for the closing
   handshake.
@@ -1785,12 +1856,35 @@ Implemented so far:
   exec endpoint: the request URL and subprotocols, v4 and v5 end of input,
   split and announced channel messages, every status form, typed
   refusals, 401 refresh for token files and exec plugins, exec plugins
-  that return no credential, refused redirects, proxies from `proxy-url`
-  and the environment (CONNECT tunnels and their refusals, `NO_PROXY`
-  rules, unsupported schemes), unreachable servers, bounded read-ahead
-  with messages near the size limit, keepalive, prompt teardown, and whole
+  that return no credential, a request that gets no status line (one
+  request, start unknown), an untrusted server certificate (terminal),
+  refused redirects, proxies from `proxy-url` and the environment
+  (CONNECT tunnels and their refusals, unsupported schemes), unreachable
+  servers, bounded read-ahead with messages near the size limit, a
+  waiting message held without a copy, the status allowance checked
+  before a message is kept, keepalive, prompt teardown, and whole
   operations through the session core with the scripted launcher behind
   the endpoint.
+- `tests/unit/test_kube.py` runs the cluster access against a local HTTPS
+  API server that records each request's token and client certificate,
+  with a scripted exec plugin. It covers replacement of each credential
+  type in both directions (on a plain request and on the exec upgrade),
+  failed replacements that send nothing old, expiry for tokens and
+  certificates against a patched clock, reuse without expiry, shared
+  runs, runs that outlive their caller, the time limit and close (the
+  plugin and a helper it started both end), no terminal, cluster
+  information, relative commands, install hints, output validation,
+  timestamps, refused combinations and impersonation, plugin settings,
+  token files and header-safe tokens, static and encrypted client keys,
+  a missing kubeconfig, the 69 proxy vectors, redacted proxy errors, the
+  plain-HTTP and CGI refusals, and requests that are never sent twice.
+  `tests/unit/data/tls/generate.sh` makes its CA, server and client
+  certificates (OpenSSL 3, EC P-256, valid for 100 years; the CA key is
+  not kept).
+- `launcher/internal/proxyvec` re-runs its test binary once per case of
+  `tests/vectors/proxy_env.json` with only that case's environment and
+  compares `http.ProxyFromEnvironment` with the recorded answer, so the
+  vectors stay Go's answers for the pinned Go release.
 - `tests/e2e` (`TRIALPOOL_E2E=1`, `TRIALPOOL_E2E_KUBECONFIG`) runs on the
   kind cluster from `dev/kind-up.sh`: kind, the node image, the
   agent-sandbox manifest (sha256-checked) and the controller (by digest)
@@ -1801,7 +1895,9 @@ Implemented so far:
   its Sandboxes with its own run ID and deletes only those.
 - In the contract and e2e suites, any skip other than upstream's root-read
   case fails the run, including a module skipped at collection
-  (`tests/strict_skips.py`), and the xfails are strict. Both CI jobs install the pin set in `constraints/tested.txt`,
+  (`tests/strict_skips.py`). That case must skip in its setup phase with
+  its own reason; a skip of the same test for another reason, or in
+  another phase, fails too. The xfails are strict. Both CI jobs install the pin set in `constraints/tested.txt`,
   Inspect included, and build the launcher with the Go image pinned by
   digest; the unit jobs keep the declared ranges.
 - `dev/launcher-itest.sh` runs the Go unit and Linux integration suites as
@@ -1812,10 +1908,17 @@ Implemented so far:
   non-pidfd and direct-child containment paths; release builds leave it
   empty. Others link `-X .../serve.testSetupBudget=1s` with one delay:
   `testLookupDelay=5s` shows that a stalled identity lookup still ends at
-  the setup deadline or at CANCEL, without READY; `testSpawnDelay` and
-  `testReadyDelay` hold the session past the deadline at the two setup
-  transitions, with and without a pending CANCEL, and show that stage 1
-  is not created at the first and READY is not sent at the second.
+  the setup deadline or at CANCEL, without READY. Four holds of 1.5 s
+  cover each setup step, with and without a pending CANCEL, for exec
+  with the default and a named user and for connect: `testSpawnDelay`
+  (after the lookup answers) and `testPrepareDelay` (after stage 1's
+  pipes and terminal are prepared, before the spawn) show that stage 1
+  is never created; `testReadyDelay` (before READY is queued) and
+  `testReadyWriteDelay` (in the writer, with READY queued and not
+  started) show that READY is never sent. The writer hold's CANCEL case
+  uses a 20 s budget, since nothing holds the session there. Go unit
+  tests cover the writer's start-by rule, withdrawal, commitment once
+  started and the drop at RESULT.
   gVisor comes from its release apt channel, and CI logs
   `runsc --version`.
 

@@ -2,15 +2,17 @@
 
 pytest counts a skip as a success, so a suite whose fixtures skipped by
 surprise would still pass. Once a suite is enabled, only the skips its
-configurations name may happen; any other skip of a test, and any skip of a
-whole module at collection, is reported as a failure. Expected failures are
-left alone and stay strict.
+configurations name may happen, each in its phase and with its exact
+reason; any other skip of a test, and any skip of a whole module at
+collection, is reported as a failure. Expected failures are left alone and
+stay strict.
 """
 
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Collection, Generator
+from collections.abc import Callable, Generator, Mapping
+from typing import NamedTuple
 
 import pytest
 
@@ -22,15 +24,30 @@ CollectHook = Callable[
 ]
 
 
-def guard(enabled_by: str, expected: Collection[str]) -> tuple[ReportHook, CollectHook]:
+class Allowed(NamedTuple):
+    """A skip a suite expects."""
+
+    #: The phase that skips: ``setup`` for a fixture, ``call`` for the body.
+    when: str
+    #: The reason exactly as given to ``pytest.skip``.
+    reason: str
+
+
+def _reason(report: pytest.TestReport | pytest.CollectReport) -> str:
+    longrepr = report.longrepr
+    text = longrepr[2] if isinstance(longrepr, tuple) else str(longrepr)
+    return text.removeprefix("Skipped: ")
+
+
+def guard(enabled_by: str, expected: Mapping[str, Allowed]) -> tuple[ReportHook, CollectHook]:
     """``pytest_runtest_makereport`` and ``pytest_make_collect_report``
     wrappers for one suite's conftest.
 
     They apply while the environment variable ``enabled_by`` is ``1``.
-    ``expected`` holds the test node IDs, relative to the repository root,
-    that may skip.
+    ``expected`` maps the test node IDs, relative to the repository root,
+    that may skip to the one skip each may report.
     """
-    allowed = frozenset(expected)
+    allowed = dict(expected)
 
     def enabled() -> bool:
         return os.environ.get(enabled_by) == "1"
@@ -48,13 +65,10 @@ def guard(enabled_by: str, expected: Collection[str]) -> tuple[ReportHook, Colle
         item: pytest.Item, call: pytest.CallInfo[None]
     ) -> Generator[None, pytest.TestReport, pytest.TestReport]:
         report = yield
-        if (
-            enabled()
-            and report.skipped
-            and not hasattr(report, "wasxfail")
-            and item.nodeid not in allowed
-        ):
-            fail(report)
+        if enabled() and report.skipped and not hasattr(report, "wasxfail"):
+            want = allowed.get(item.nodeid)
+            if want is None or Allowed(report.when, _reason(report)) != want:
+                fail(report)
         return report
 
     @pytest.hookimpl(wrapper=True, tryfirst=True)

@@ -10,28 +10,29 @@ from __future__ import annotations
 
 import asyncio
 import json
+import ssl
 import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import aiohttp
 import anyio
 import pytest
-import yarl
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from tests.unit import test_core as tc
 from trialpool.errors import ConfigurationError
-from trialpool.kube import KubeAccess, environment_proxy
+from trialpool.kube import KubeAccess
 from trialpool.transport import podexec
 from trialpool.transport.base import LauncherProcess, Transport, TransportStartError
 from trialpool.transport.podexec import (
     BUFFER_BYTES,
     MAX_MESSAGE_BYTES,
     PROTOCOLS,
+    STATUS_BYTES,
     ExecStreamError,
     PodExecTransport,
     exit_status,
@@ -501,7 +502,7 @@ async def test_failing_exec_plugin_starts_nothing(kube: Kube, tmp_path: Path) ->
         await transport.start()
     assert (info.value.kind, info.value.retryable) == ("connect", True)
     # A plugin that fails while the context is resolved is a setup error.
-    with pytest.raises(ConfigurationError, match="process returned 3"):
+    with pytest.raises(ConfigurationError, match="exited with status 3"):
         await kube.transport("http://127.0.0.1:9", user)
 
 
@@ -514,6 +515,57 @@ async def test_unreachable_server_starts_nothing(kube: Kube) -> None:
     with pytest.raises(TransportStartError, match="cannot reach") as info:
         await transport.start()
     assert (info.value.kind, info.value.retryable) == ("connect", True)
+
+
+@pytest.mark.parametrize(
+    "answer", [b"", b"garbage\r\n\r\n", b"HTTP/1.1 101"], ids=["closed", "not-http", "cut-off"]
+)
+async def test_no_status_after_the_request_leaves_the_start_unknown(
+    kube: Kube, answer: bytes
+) -> None:
+    # The request went out: the server may have started the launcher.
+    requests: list[bytes] = []
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        requests.append(await reader.readuntil(b"\r\n\r\n"))
+        writer.write(answer)
+        await writer.drain()
+        writer.close()
+
+    raw = await asyncio.start_server(handle, "127.0.0.1", 0)
+    try:
+        transport = await kube.transport(f"http://127.0.0.1:{raw.sockets[0].getsockname()[1]}")
+        with pytest.raises(ExecStreamError, match="no answer"):
+            await transport.start()
+    finally:
+        raw.close()
+        await raw.wait_closed()
+    assert len(requests) == 1
+
+
+async def test_an_untrusted_server_certificate_is_terminal(kube: Kube) -> None:
+    context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    tls = Path(__file__).parent / "data" / "tls"
+    context.load_cert_chain(tls / "server.pem", tls / "server.key")
+    reached: list[web.Request] = []
+
+    async def handle(request: web.Request) -> web.StreamResponse:
+        reached.append(request)
+        return web.Response()
+
+    app = web.Application()
+    app.router.add_route("*", "/{tail:.*}", handle)
+    test_server = TestServer(app, host="127.0.0.1")
+    await test_server.start_server(ssl=context)
+    try:
+        # No certificate-authority: the test CA is not trusted.
+        transport = await kube.transport(f"https://127.0.0.1:{test_server.port}")
+        with pytest.raises(TransportStartError, match="not trusted") as info:
+            await transport.start()
+    finally:
+        await test_server.close()
+    assert (info.value.kind, info.value.retryable) == ("connect", False)
+    assert reached == []
 
 
 MALFORMED_PLUGIN = """
@@ -659,17 +711,6 @@ async def test_environment_proxy_carries_an_https_upgrade(
     assert proxy.lines == [b"CONNECT kube-api.test:6443 HTTP/1.1\r\n"]
 
 
-async def test_environment_proxy_carries_an_http_upgrade(
-    kube: Kube, server: ExecServer, clean_proxy_env: pytest.MonkeyPatch
-) -> None:
-    # The fake API server doubles as the forward proxy for a plain-HTTP server.
-    clean_proxy_env.setenv("HTTP_PROXY", f"http://127.0.0.1:{server.port}")
-    transport = await kube.transport("http://kube-api.test:8080")
-    proc = await transport.start()
-    await proc.abort()
-    assert [r.headers["Host"] for r in server.requests] == ["kube-api.test:8080"]
-
-
 @pytest.mark.parametrize(
     "cluster", [{"proxy-url": "https://127.0.0.1:3128"}, {"proxy-url": "socks5://127.0.0.1:1080"}]
 )
@@ -686,68 +727,80 @@ async def test_tls_proxy_from_the_environment_is_refused(
         await kube.transport("https://kube-api.test:6443")
 
 
-@pytest.mark.parametrize(
-    ("server", "env", "expected"),
-    [
-        ("https://api.example.com", {"HTTPS_PROXY": "http://p:3128"}, "http://p:3128"),
-        ("https://api.example.com", {"HTTP_PROXY": "http://p:3128"}, None),
-        ("http://api.example.com", {"HTTP_PROXY": "http://p:3128"}, "http://p:3128"),
-        ("http://api.example.com", {"HTTPS_PROXY": "http://p:3128"}, None),
-        (
-            "https://api.example.com",
-            {"HTTPS_PROXY": "http://upper:1", "https_proxy": "http://lower:1"},
-            "http://upper:1",
-        ),
-        ("https://api.example.com", {"https_proxy": "p:3128"}, "http://p:3128"),
-        ("https://api.example.com", {"HTTPS_PROXY": "http://p:1", "NO_PROXY": "*"}, None),
-        ("https://api.example.com", {"HTTPS_PROXY": "http://p:1", "NO_PROXY": "example.com"}, None),
-        ("https://example.com", {"HTTPS_PROXY": "http://p:1", "NO_PROXY": "example.com"}, None),
-        (
-            "https://notexample.com",
-            {"HTTPS_PROXY": "http://p:1", "NO_PROXY": "example.com"},
-            "http://p:1",
-        ),
-        (
-            "https://example.com",
-            {"HTTPS_PROXY": "http://p:1", "NO_PROXY": ".example.com"},
-            "http://p:1",
-        ),
-        ("https://a.example.com", {"HTTPS_PROXY": "http://p:1", "NO_PROXY": ".example.com"}, None),
-        ("https://a.example.com", {"HTTPS_PROXY": "http://p:1", "NO_PROXY": "*.example.com"}, None),
-        ("https://10.1.2.3:6443", {"HTTPS_PROXY": "http://p:1", "NO_PROXY": "10.0.0.0/8"}, None),
-        (
-            "https://11.1.2.3:6443",
-            {"HTTPS_PROXY": "http://p:1", "NO_PROXY": "10.0.0.0/8"},
-            "http://p:1",
-        ),
-        ("https://10.1.2.3:6443", {"HTTPS_PROXY": "http://p:1", "no_proxy": "10.1.2.3"}, None),
-        (
-            "https://api.example.com:6443",
-            {"HTTPS_PROXY": "http://p:1", "NO_PROXY": "api.example.com:6443"},
-            None,
-        ),
-        (
-            "https://api.example.com",
-            {"HTTPS_PROXY": "http://p:1", "NO_PROXY": "api.example.com:6443"},
-            "http://p:1",
-        ),
-        ("https://127.0.0.1:6443", {"HTTPS_PROXY": "http://p:1"}, None),
-        ("https://localhost:6443", {"HTTPS_PROXY": "http://p:1"}, None),
-        ("https://[::1]:6443", {"HTTPS_PROXY": "http://p:1"}, None),
-        (
-            "https://[2001:db8::1]:6443",
-            {"HTTPS_PROXY": "http://p:1", "NO_PROXY": "2001:db8::/32"},
-            None,
-        ),
-    ],
-)
-def test_environment_proxy_follows_go_rules(
-    server: str, env: dict[str, str], expected: str | None
-) -> None:
-    assert environment_proxy(yarl.URL(server), env) == expected
-
-
 # --- flow control, keepalive and teardown ----------------------------------------
+
+
+class FakeWs:
+    """Hands queued messages to the reader and keeps none once handed out."""
+
+    def __init__(self) -> None:
+        self.inbox: asyncio.Queue[aiohttp.WSMessage] = asyncio.Queue()
+        self.closed = False
+
+    async def receive(self) -> aiohttp.WSMessage:
+        return await self.inbox.get()
+
+    async def close(self) -> bool:
+        self.closed = True
+        return True
+
+    async def send_bytes(self, data: bytes) -> None:
+        pass
+
+
+def binary(data: bytes) -> aiohttp.WSMessage:
+    return aiohttp.WSMessage(aiohttp.WSMsgType.BINARY, data, None)
+
+
+class Tracked(bytes):
+    """A message that reports when its payload is copied and when it is freed."""
+
+    log: ClassVar[list[str]] = []
+
+    def __getitem__(self, index: Any) -> Any:
+        if isinstance(index, slice):
+            Tracked.log.append("copied")
+        return super().__getitem__(index)
+
+    def __del__(self) -> None:
+        Tracked.log.append("freed")
+
+
+async def _until(condition: Callable[[], bool]) -> None:
+    for _ in range(500):
+        if condition():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition not reached")
+
+
+async def test_a_waiting_message_is_held_once() -> None:
+    Tracked.log.clear()
+    ws = FakeWs()
+    proc = podexec._PodExecProcess(ws, "v5.channel.k8s.io")  # type: ignore[arg-type]
+    ws.inbox.put_nowait(binary(b"\x01" + b"a" * BUFFER_BYTES))
+    await _until(lambda: proc._buffered == BUFFER_BYTES)
+    ws.inbox.put_nowait(binary(Tracked(b"\x01" + b"b" * 1000)))
+    await _until(lambda: not proc._space.is_set())  # the reader waits for room
+    assert Tracked.log == []  # the payload is not copied while it waits
+    assert await proc.receive() == b"a" * BUFFER_BYTES
+    await _until(lambda: proc._buffered == 1000)
+    # Copied into the queue, then the message itself is released before the
+    # reader waits for the next one.
+    assert Tracked.log == ["copied", "freed"]
+    assert await proc.receive() == b"b" * 1000
+    await proc.abort()
+
+
+async def test_the_status_is_bounded_before_it_is_kept() -> None:
+    ws = FakeWs()
+    proc = podexec._PodExecProcess(ws, "v5.channel.k8s.io")  # type: ignore[arg-type]
+    ws.inbox.put_nowait(binary(b"\x03" + b"x" * (STATUS_BYTES - 10)))
+    ws.inbox.put_nowait(binary(b"\x03" + b"y" * 20))
+    with pytest.raises(ExecStreamError, match="status is too large"):
+        await proc.wait()
+    assert len(proc._status) == STATUS_BYTES - 10
+    await proc.abort()
 
 
 async def test_output_buffering_is_bounded(

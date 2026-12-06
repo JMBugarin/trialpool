@@ -12,7 +12,7 @@ import pytest
 import pytest_asyncio
 
 from tests.e2e.kind_cluster import RUN_LABEL, kubeconfig, kubectl
-from tests.strict_skips import guard
+from tests.strict_skips import Allowed, guard
 from trialpool.kube import KubeAccess
 
 
@@ -28,7 +28,11 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
 # Only upstream's root-read case may skip.
 pytest_runtest_makereport, pytest_make_collect_report = guard(
     "TRIALPOOL_E2E",
-    {"tests/e2e/test_self_check_podexec.py::test_read_file_not_allowed[debian-root]"},
+    {
+        "tests/e2e/test_self_check_podexec.py::test_read_file_not_allowed[debian-root]": Allowed(
+            "setup", "root can read files without read bits"
+        )
+    },
 )
 
 

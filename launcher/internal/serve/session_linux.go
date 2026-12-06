@@ -41,25 +41,38 @@ const (
 
 // Test-build settings, empty in release builds. The integration tests link
 // launchers with -X .../serve.testSetupBudget=1s and one delay:
-// testLookupDelay stalls the identity lookup, testSpawnDelay holds the
-// session after the lookup answers and before stage 1 is created, and
-// testReadyDelay holds it after stage 1 verifies and before READY. They show
-// that the setup deadline and CANCEL still decide each setup transition
-// (section 5.6).
-var testSetupBudget, testLookupDelay, testSpawnDelay, testReadyDelay string
+// testLookupDelay stalls the identity lookup; testSpawnDelay holds the
+// session after the lookup answers, before the first check; testPrepareDelay
+// holds it after stage 1's descriptors are prepared, before the last check
+// and the spawn; testReadyDelay holds it after stage 1 verifies, before the
+// check that precedes READY; and testReadyWriteDelay holds the writer once
+// while READY is queued and not started. They show that the setup deadline
+// and CANCEL still decide each setup transition (section 5.6).
+var testSetupBudget, testLookupDelay, testSpawnDelay, testPrepareDelay, testReadyDelay, testReadyWriteDelay string
 
 // testBuild reports whether any test-build setting is present.
 func testBuild() bool {
-	return testSetupBudget != "" || testLookupDelay != "" || testSpawnDelay != "" || testReadyDelay != ""
+	return testSetupBudget != "" || testLookupDelay != "" || testSpawnDelay != "" ||
+		testPrepareDelay != "" || testReadyDelay != "" || testReadyWriteDelay != ""
 }
 
 // testHold sleeps for a test-build delay and notes it on the diagnostic
 // channel. Release builds never hold.
-func (s *session) testHold(setting, where string) {
-	if d, err := time.ParseDuration(setting); err == nil && d > 0 {
-		s.diag.printf("launcher: test build: holding %s for %v", where, d)
-		time.Sleep(d)
+func (s *session) testHold(setting, where string) { s.diag.testHold(setting, where) }
+
+func (d *diag) testHold(setting, where string) {
+	if t, err := time.ParseDuration(setting); err == nil && t > 0 {
+		d.printf("launcher: test build: holding %s for %v", where, t)
+		time.Sleep(t)
 	}
+}
+
+// writerHold is the writer's test-build hold, nil in release builds.
+func writerHold(d *diag) func() {
+	if testReadyWriteDelay == "" {
+		return nil
+	}
+	return func() { d.testHold(testReadyWriteDelay, "READY in the writer") }
 }
 
 // setupBudget is the startup-to-READY budget.
@@ -123,9 +136,10 @@ type session struct {
 func Main() int {
 	in := sysx.Pollable(0, "stdin")
 	out := sysx.Pollable(1, "stdout")
+	d := newDiag()
 	s := &session{
-		w:        newWriter(out),
-		diag:     newDiag(),
+		w:        newWriter(out, writerHold(d)),
+		diag:     d,
 		frames:   make(chan frameEvent),
 		sigs:     make(chan os.Signal, 4),
 		records:  make(chan recordEvent, 8),
@@ -337,12 +351,15 @@ func (s *session) run(inst [proto.InstanceLen]byte) int {
 			return s.finishIdle(errorResult(s, proto.KindInternal, proto.EffectsNone), true)
 		}
 	}
+	// Termination and the deadline also come before an identity error, and
+	// nothing is prepared once the budget has run out. startStage1 checks
+	// again immediately before the spawn.
 	s.testHold(testSpawnDelay, "before stage 1")
 	if r := s.setupCheck(setupDeadline); r != nil {
 		return r()
 	}
 	if r := s.startStage1(id, setupDeadline); r != nil {
-		return s.finish(r)
+		return r()
 	}
 
 	// Stage 1 verifies the identity; READY follows record 1.
@@ -379,14 +396,30 @@ func (s *session) run(inst [proto.InstanceLen]byte) int {
 	if r := s.setupCheck(setupDeadline); r != nil {
 		return r()
 	}
-	s.w.control(proto.FrameReady, nil)
+	// READY is committed when the writer starts it, which it does only
+	// before the setup deadline. Until then it can be withdrawn, and a
+	// session that ends first never sends it (section 5.6).
+	s.w.offer(proto.FrameReady, nil, setupDeadline)
 
-	// HEADER, within its own budget.
+	// HEADER, within its own budget from READY being queued. The setup
+	// deadline still decides an unstarted READY.
 	headerTimer := time.NewTimer(headerBudget)
 	defer headerTimer.Stop()
+	setupC := setup.C
 	var hdrPayload []byte
 	for hdrPayload == nil {
 		select {
+		case <-setupC:
+			if !s.w.withdraw(proto.FrameReady) {
+				setupC = nil // READY started in time
+				continue
+			}
+			// READY was never sent: setup did not complete in time.
+			// Termination requests still come first.
+			if r := s.setupCheck(setupDeadline); r != nil {
+				return r()
+			}
+			return s.finishIdle(errorResult(s, proto.KindDeadline, proto.EffectsNone), true)
 		case ev := <-s.frames:
 			if ev.err == nil && ev.f.Type == proto.FrameHeader {
 				hdrPayload = ev.f.Payload
@@ -439,12 +472,14 @@ func (s *session) preHeaderFrame(ev frameEvent) func() int {
 	return func() int { return s.badHeader(nil) }
 }
 
-// setupCheck runs at the two setup transitions: before stage 1 is created
-// and before READY. When several select cases are ready, Go picks one at
-// random, so the lookup answer or stage 1's verification can be taken while
-// the setup deadline has passed or a CANCEL, signal or out-of-order frame is
-// waiting. Those end the session instead, termination requests first. It
-// returns a finisher when the session must end.
+// setupCheck runs at the setup transitions: after the lookup answers,
+// immediately before the spawn that creates stage 1, before READY is
+// queued, and when the setup deadline finds READY unstarted. When several
+// select cases are ready, Go picks one at random, so the lookup answer or
+// stage 1's verification can be taken while the setup deadline has passed
+// or a CANCEL, signal or out-of-order frame is waiting. Those end the
+// session instead, termination requests first. It returns a finisher when
+// the session must end.
 func (s *session) setupCheck(deadline time.Time) func() int {
 	cancelled := func() int { return s.finishIdle(s.result(proto.StatusCancelled, proto.EffectsNone), true) }
 	select {
@@ -584,39 +619,44 @@ func (s *session) target() identity {
 }
 
 // startStage1 creates the pipes and starts stage 1 with the resolved
-// identity. Handing it the binding is bounded by the setup deadline. It
-// returns a RESULT when the session must end.
-func (s *session) startStage1(id identity, setupDeadline time.Time) *proto.Result {
+// identity. The last setup check runs after every descriptor is prepared,
+// immediately before the spawn; a refusal closes them. Handing stage 1 the
+// binding is bounded by the setup deadline. It returns a finisher when the
+// session must end.
+func (s *session) startStage1(id identity, setupDeadline time.Time) func() int {
+	end := func(r *proto.Result) func() int { return func() int { return s.finish(r) } }
 	if forceFallback != "" {
 		s.diag.printf("launcher: test build: containment fallbacks forced (%s)", forceFallback)
 	}
 	if testBuild() {
-		s.diag.printf("launcher: test build: setup budget %q, delays: lookup %q, spawn %q, ready %q",
-			testSetupBudget, testLookupDelay, testSpawnDelay, testReadyDelay)
+		s.diag.printf("launcher: test build: setup budget %q, delays: lookup %q, spawn %q, prepare %q, ready %q, ready write %q",
+			testSetupBudget, testLookupDelay, testSpawnDelay, testPrepareDelay, testReadyDelay, testReadyWriteDelay)
 	}
 	if id.unsupported {
-		return errorResult(s, proto.KindUserNotSupported, proto.EffectsNone)
+		return end(errorResult(s, proto.KindUserNotSupported, proto.EffectsNone))
 	}
 	if id.err != nil {
 		s.diag.printf("launcher: resolve the user: %v", id.err)
-		return errorResult(s, proto.KindInternal, proto.EffectsNone)
+		return end(errorResult(s, proto.KindInternal, proto.EffectsNone))
 	}
 	expect, cred := id.expect, id.cred
 	s.home = id.home
 
 	var child []int // stage 1's descriptors 0..5
-	var mine []int  // stage 0's ends, closed on failure
-	fail := func(what string, err error) *proto.Result {
+	var mine []int  // stage 0's ends
+	release := func() {
 		for _, fd := range child {
-			if fd >= 0 {
-				unix.Close(fd)
-			}
+			unix.Close(fd)
 		}
 		for _, fd := range mine {
 			unix.Close(fd)
 		}
+		child, mine = nil, nil
+	}
+	fail := func(what string, err error) func() int {
+		release()
 		s.diag.printf("launcher: %s: %v", what, err)
-		return errorResult(s, proto.KindInternal, proto.EffectsNone)
+		return end(errorResult(s, proto.KindInternal, proto.EffectsNone))
 	}
 	pipe := func() (r, w int, err error) {
 		r, w, err = sysx.Pipe()
@@ -682,22 +722,25 @@ func (s *session) startStage1(id identity, setupDeadline time.Time) *proto.Resul
 			Credential: cred,
 		},
 	}
+	// Stage 1 is created by the spawn call. Nothing but the call itself
+	// separates it from this check (section 5.6).
+	s.testHold(testPrepareDelay, "with stage 1's descriptors prepared")
+	if r := s.setupCheck(setupDeadline); r != nil {
+		release()
+		return r
+	}
 	sup, err := spawn(s.exe, attr)
 	for _, fd := range child {
-		if fd != devnull {
-			unix.Close(fd)
-		}
+		unix.Close(fd)
 	}
 	child = nil
 	if err != nil {
-		for _, fd := range mine {
-			unix.Close(fd)
-		}
+		release()
 		if errors.Is(err, unix.EPERM) && cred != nil {
-			return errorResult(s, proto.KindUserNotSupported, proto.EffectsNone)
+			return end(errorResult(s, proto.KindUserNotSupported, proto.EffectsNone))
 		}
 		s.diag.printf("launcher: start stage 1: %v", err)
-		return errorResult(s, proto.KindInternal, proto.EffectsNone)
+		return end(errorResult(s, proto.KindInternal, proto.EffectsNone))
 	}
 	s.sup = sup
 	if testBuild() {

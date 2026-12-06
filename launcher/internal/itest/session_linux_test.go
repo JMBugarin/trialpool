@@ -348,23 +348,36 @@ func waitDiag(t *testing.T, h *host, want string, timeout time.Duration) {
 }
 
 // TestSetupTransitionsYieldToTheDeadlineAndCancel holds the session at each
-// setup transition, after the lookup answers and after stage 1 verifies,
-// until the 1 s setup budget has run out or a CANCEL is waiting. Whatever
-// select case brought the session there, stage 0 must end it at the
-// transition: without starting stage 1 at the first and without READY at
-// the second (section 5.6).
+// setup step until the 1 s setup budget has run out or a CANCEL is waiting:
+// after the lookup answers, after stage 1's descriptors are prepared (the
+// last step before the spawn), after stage 1 verifies, and in the writer
+// while READY is queued and not started. Whatever select case brought the
+// session there, stage 0 must end it at the transition: without starting
+// stage 1 at the first two and without READY at the last two (section 5.6).
 func TestSetupTransitionsYieldToTheDeadlineAndCancel(t *testing.T) {
 	const budget, hold = time.Second, 1500 * time.Millisecond
-	link := func(name, delay string) string {
+	link := func(name, delay string, budget time.Duration) string {
 		const pkg = "github.com/JMBugarin/trialpool/launcher/internal/serve."
 		return buildLauncher(name, "-X "+pkg+"testSetupBudget="+budget.String()+" -X "+pkg+delay+"="+hold.String())
 	}
+	spawn := link("launcher-spawn-hold", "testSpawnDelay", budget)
+	prepare := link("launcher-prepare-hold", "testPrepareDelay", budget)
+	ready := link("launcher-ready-hold", "testReadyDelay", budget)
+	readyWrite := link("launcher-ready-write-hold", "testReadyWriteDelay", budget)
 	for _, tc := range []struct {
 		name, bin, where string
 		stage1           bool // whether stage 1 runs before the transition
+		// cancelBin is the launcher for the CANCEL case. The session holds
+		// keep the session from reading until both the deadline and CANCEL
+		// are waiting. The writer hold does not, so its CANCEL case uses a
+		// long budget to keep the deadline out of the race.
+		cancelBin string
 	}{
-		{"spawn", link("launcher-spawn-hold", "testSpawnDelay"), "before stage 1", false},
-		{"ready", link("launcher-ready-hold", "testReadyDelay"), "before READY", true},
+		{"spawn", spawn, "before stage 1", false, spawn},
+		{"prepare", prepare, "with stage 1's descriptors prepared", false, prepare},
+		{"ready", ready, "before READY", true, ready},
+		{"ready-write", readyWrite, "READY in the writer", true,
+			link("launcher-ready-write-hold-long", "testReadyWriteDelay", 20*time.Second)},
 	} {
 		check := func(t *testing.T, h *host, r *proto.Result, status, kind string) {
 			t.Helper()
@@ -387,12 +400,20 @@ func TestSetupTransitionsYieldToTheDeadlineAndCancel(t *testing.T) {
 				t.Fatalf("stage 1 started: %v, want %v; stderr: %s", started, tc.stage1, diag)
 			}
 		}
-		for _, user := range []string{"", "tpuser"} {
-			t.Run(tc.name+"/deadline/"+map[bool]string{true: "default", false: "named"}[user == ""], func(t *testing.T) {
+		for _, v := range []struct {
+			name string
+			mode byte
+			user string
+		}{
+			{"default", proto.ModeExec, ""},
+			{"named", proto.ModeExec, "tpuser"},
+			{"connect", proto.ModeConnect, "tpuser"}, // also prepares a terminal
+		} {
+			t.Run(tc.name+"/deadline/"+v.name, func(t *testing.T) {
 				h := startServe(t, serveOpts{bin: tc.bin})
 				inst := h.hello()
 				start := time.Now()
-				h.send(proto.FrameBind, bindPayload(proto.ModeExec, user, true, inst))
+				h.send(proto.FrameBind, bindPayload(v.mode, v.user, true, inst))
 				r, answered, _ := timedResult(h, start, hold+3*time.Second)
 				if answered < hold {
 					t.Fatalf("RESULT after %v, before the %v hold ended", answered, hold)
@@ -401,7 +422,7 @@ func TestSetupTransitionsYieldToTheDeadlineAndCancel(t *testing.T) {
 			})
 		}
 		t.Run(tc.name+"/cancel", func(t *testing.T) {
-			h := startServe(t, serveOpts{bin: tc.bin})
+			h := startServe(t, serveOpts{bin: tc.cancelBin})
 			inst := h.hello()
 			start := time.Now()
 			h.send(proto.FrameBind, bindPayload(proto.ModeExec, "tpuser", true, inst))
@@ -411,7 +432,7 @@ func TestSetupTransitionsYieldToTheDeadlineAndCancel(t *testing.T) {
 			if answered < hold {
 				t.Fatalf("RESULT after %v, before the %v hold ended", answered, hold)
 			}
-			// Both the deadline and CANCEL are pending; termination wins.
+			// Termination wins over the deadline and over READY.
 			check(t, h, r, proto.StatusCancelled, "")
 		})
 	}
