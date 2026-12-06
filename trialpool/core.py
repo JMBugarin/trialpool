@@ -401,7 +401,7 @@ class _Session:
         However the caller's cancellation lands, the session's outcome is
         assessed first and fences the environment when it must (7.6).
         """
-        self.core._active.add(self)
+        self.core._opened(self)
         try:
             with self.scope:
                 await self._run()
@@ -415,7 +415,7 @@ class _Session:
                     )
             raise
         finally:
-            self.core._active.discard(self)
+            self.core._closed_session(self)
 
     async def _run(self) -> None:
         start = time.monotonic()
@@ -801,7 +801,10 @@ class SandboxCore:
         self.on_fence = on_fence
         self.fenced: str | None = None
         self.fenced_kind: str | None = None
+        #: Why the environment takes no new operations (sample cleanup).
+        self.closed: str | None = None
         self._active: set[_Session] = set()
+        self._idle: anyio.Event | None = None
 
     # --- shared machinery -----------------------------------------------------
 
@@ -858,6 +861,37 @@ class SandboxCore:
                 phase=phase,
                 kind=self.fenced_kind or "fenced",
             )
+        if self.closed is not None:
+            raise TransportError(
+                f"sandbox environment is closed: {self.closed}", phase=phase, kind="closed"
+            )
+
+    # --- sessions and draining ------------------------------------------------
+
+    @property
+    def active_sessions(self) -> int:
+        """Sessions open now, including ones unwinding after a cancellation."""
+        return len(self._active)
+
+    def _opened(self, session: _Session) -> None:
+        self._active.add(session)
+
+    def _closed_session(self, session: _Session) -> None:
+        self._active.discard(session)
+        if not self._active and self._idle is not None:
+            self._idle.set()
+
+    def close(self, reason: str) -> None:
+        """Refuse new operations; sessions already open run to their end."""
+        if self.closed is None:
+            self.closed = reason
+
+    async def drain(self) -> None:
+        """Wait until no session is open. The caller bounds the wait."""
+        while self._active:
+            if self._idle is None or self._idle.is_set():
+                self._idle = anyio.Event()
+            await self._idle.wait()
 
     def _user(self, user: str | None) -> bytes | None:
         if user is None:

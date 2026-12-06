@@ -105,6 +105,15 @@ those sources. Re-check every fact on a version bump.
 - **Lifecycle** (`_eval/task/run.py`, `util/_sandbox/context.py`):
   - Inspect may call `task_init` again after a failure, and calls no cleanup
     for a failed `task_init`.
+  - `task_init` and `task_cleanup` run once per sandbox configuration and
+    run, with the task names `"startup"` and `"shutdown"`; `sample_init`
+    gets the task's unqualified name and `sample_cleanup` the qualified one.
+    With `--no-sandbox-cleanup` Inspect calls no `sample_cleanup` at all.
+  - If writing `Sample.files` or the setup script fails after `sample_init`
+    returned, Inspect calls `sample_cleanup(..., interrupted=True)` itself.
+  - Once files and setup are done, Inspect calls `connection()` on every
+    environment of every sample. It skips `NotImplementedError` and
+    `ConnectionError`; any other exception fails the sample.
   - Between `sample_init` and publishing `ActiveSample.sandbox_environments`,
     Inspect writes `Sample.files` with `write_file` and runs the setup script
     with `write_file` plus three `exec` calls (`chmod`, the script, `rm`).
@@ -831,7 +840,9 @@ or tail truncation.
 
 A per-process semaphore (`exec_concurrency`) bounds open sessions. Waiting
 for a slot does not count against the command timeout, but the holder and
-claim lifetime must still permit dispatch.
+claim lifetime must still permit dispatch. Configurations with the same
+`exec_concurrency` share one semaphore per event loop. Every session counts,
+so Inspect's `concurrency` argument to `exec` selects nothing.
 
 ## 8. File operations
 
@@ -1174,8 +1185,12 @@ probing the target, `sample_init` writes those bytes as the default user
 to `<WORKDIR>/.trialpool/sample.json` in that environment, before returning.
 This path is reserved when provider config is present. The driver rejects
 any Inspect file/setup destination that resolves lexically to this path or
-its ancestor; trusted task files must also avoid aliases to the reserved
-location. No metadata can change credentials, launcher wiring or claim
+its ancestor: `write_file` resolves the destination against WORKDIR
+(collapsing `.`, `..` and repeated slashes) and raises `PermissionError`
+before any session. Trusted task files must also avoid aliases to the
+reserved location. Sample data for an environment whose `.trialpool`
+directory would be the launcher's (WORKDIR `/` with the default
+`launcher_path`) is a `ConfigurationError`. No metadata can change credentials, launcher wiring or claim
 fields. Inspect then injects `Sample.files` and executes setup normally
 (section 2.1). Report provider injection and failures as initialization.
 
@@ -1300,7 +1315,9 @@ if its POST reply was lost. Delete only exact owned Claim UIDs. If a GET
 still gives 404 for an ambiguous POST, fence and delete that attempt's
 Lease to allow Kubernetes GC to collect a late ownerless dependent.
 Track remaining failures via the Lease/claim annotations, explicit GC
-and hard expiry. Never delete another allocation's slot.
+and hard expiry. Never delete another allocation's slot. Rollback and
+retirement stop the holder's renewals when they end, also when their
+30 s budget runs out first, so GC can take over the Lease.
 
 ### 12.5 Lifetime and holder fencing
 
@@ -1322,7 +1339,9 @@ A successful acknowledgement gives a local monotonic dispatch deadline
 that deadline passes, a renewal CAS loses to a new holder/state or
 a Lease cannot be verified. A response that arrives after loss of
 authority never reactivates a holder. On loss, fence locally, cancel
-active sessions and retire or roll back known owned claims. GC uses
+active sessions and retire or roll back known owned claims. A holder
+without authority leaves its Lease to GC: it may now be another
+worker's. GC uses
 `renewTime + 45s` as its UTC cutoff; venue preflight requires driver
 and cleanup clocks within two seconds of UTC and excludes a venue that
 cannot bound clock uncertainty. If liveness cannot be established,
@@ -1455,16 +1474,19 @@ pods:
   configuration and any trusted scorer fixtures. Return `default` first,
   then other environments in configuration order. Roll back the entire
   sample if any step fails.
-- **`sample_cleanup(..., interrupted)`** drains session tasks and retires
-  its owned claims within a shielded 30 s cleanup budget, also when
-  interrupted. **`task_cleanup(..., cleanup)`** handles only this
-  process's leftover allocations with known matching task/config
-  ownership and no active sample or session. Track local ownership by
-  process, run, eval and sample lifetime. The callback lacks an eval ID;
-  when task/config match multiple active invocations, leave ambiguous
-  holders alone for their sample cleanup/expiry. With cleanup disabled,
-  transition idle, unambiguously owned leases to retained, and log
-  connection handles for still-valid bindings.
+- **`sample_cleanup(..., interrupted)`** stops new work, waits up to 10 s
+  for open sessions, then fences any still open (which cancels and
+  retires them, 7.6) and retires its owned claims within the shielded
+  30 s budget, also when interrupted. **`task_cleanup(..., cleanup)`**
+  handles only this process's leftover allocations with known matching
+  configuration ownership and no active sample or session. Inspect passes
+  no task name (2.1), so ownership is by configuration within the process,
+  tracked against each environment's Inspect sample. The callback lacks an
+  eval ID; when another `task_init` of the same configuration is still
+  open in this process, leave its environments alone for their sample
+  cleanup/expiry. With cleanup disabled, transition idle, unambiguously
+  owned leases to retained, and log connection handles for still-valid
+  bindings (until connect lands, the claim and pod names).
 - **`connection(*, user)`** runs the pre-I/O checks and a read-only identity
   probe for the selected user. The returned
   `SandboxConnection(type="trialpool", command=..., container=<pod name>)`
@@ -1482,6 +1504,8 @@ pods:
   the pinned kubeconfig context, server and CA identity. Load credentials
   afresh from those trusted sources. Never reconstruct the target from
   a claim name or accept CLI overrides to the binding or requested user.
+  Until `trialpool connect` lands, `connection()` raises
+  `NotImplementedError`, which Inspect skips (2.1).
 - **Connect lifetime.** Under the live driver, register the CLI session
   with the holder via a same-user local control socket in that directory;
   obtain a session grant before opening the transport. The holder drains
@@ -1831,6 +1855,24 @@ Implemented so far:
   passed through), lifetime checks before each retry and after a slot
   wait, timeouts beyond the wire limit, a file ETIMEDOUT that stays a
   plain `OSError`, and deadlines or cancellations after undelivered input.
+- `tests/unit/test_lifecycle.py` runs claims, holder Leases, binding,
+  rollback and retirement against `tests/unit/kube_fake.py`, an in-memory
+  API server with agent-sandbox's claim binding (warm adoption and cold
+  creation), owner-based garbage collection and injected faults before or
+  after a request takes effect.
+- `tests/unit/test_provider.py` runs the provider over the same fake API,
+  with each bound pod's sessions served by the scripted launcher
+  (`tests/unit/launcher_fake.py`, shared with `test_core.py`). It covers
+  the returned order, the default user on every call, the sample file
+  (content, user, path), sample data validation before any request, the
+  reserved path and its ancestors, the template's working directory,
+  rollback of every environment after a probe failure, a pool miss, a
+  binding change during the first probe, a failed sample-data write, a
+  root default user under `hardened`, and a cancelled `sample_init`;
+  fences that hold until the pod is gone, holder loss (the Lease left to
+  GC), sessions still open at cleanup, `task_init`'s read-only pool
+  checks, and `task_cleanup` retiring leftovers, retaining without
+  cleanup, and leaving another open run's environments alone.
 - `tests/contract` (`TRIALPOOL_CONTRACT=1`) runs Inspect's unchanged
   self-check against the real launcher through
   `docker exec -i CONTAINER /.trialpool/launcher serve`. Containers start
@@ -2008,7 +2050,7 @@ Fix flaky tests before treating them as gate evidence.
 | Gate | Open work |
 | --- | --- |
 | `TP-G3-warmpool` | Claims, holder Leases, binding, rollback and GC (12); the provider (12.9); warm-pool evidence and sample injection (11); the router transport and its manifests, with `appProtocol: kubernetes.io/h2c` on the Gateway backend port (10); deploy manifests and the kind CI job; Inspect's self-check over both transports through the provider, including unsupported-user and file-error cases. |
-| `trialpool connect` | Host side of connect mode (PTY bytes, RESIZE, the CLI session) over both transports. The launcher side exists; the host core implements exec, read, write and probe. |
+| `trialpool connect` | Host side of connect mode (PTY bytes, RESIZE, the CLI session) over both transports. The launcher side exists; the host core implements exec, read, write and probe. Inspect calls `connection()` for every environment as each sample starts (2.1), so the probe and record it requires must not slow sample start. |
 | Telemetry/benchmark | Implement and verify the durable attempt journal and timing/denominator instrumentation (15), including driver crash and disabled sample log. |
 | Phase 2 benchmarks | Freeze `benchmarks/PROTOCOL.md` before cloud spend with per-arm timing, verified Kueue/gVisor/Spot placement, explicit baseline and speedup, intentional cold mode, CI and teardown controls, and time/cost denominators for misses and interrupted runs (16). |
 | Upstream packaging | Build and fresh-install the renamed distribution/import package and test both provider registrations, CLI/extras, license/typing/test exclusion and runtime imports at lowest-direct pins (18). |

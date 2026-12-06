@@ -23,7 +23,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from tests.unit import test_core as tc
+from tests.unit import launcher_fake as tc
 from trialpool.errors import ConfigurationError
 from trialpool.kube import KubeAccess
 from trialpool.transport import podexec

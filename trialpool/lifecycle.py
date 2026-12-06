@@ -113,6 +113,15 @@ def pod_container(pod: dict[str, Any], container: str | None) -> str | None:
     return container if container in names else None
 
 
+def container_working_dir(pod: dict[str, Any], container: str) -> str | None:
+    """The container's ``workingDir`` as the template pinned it (section 4)."""
+    for entry in (pod.get("spec") or {}).get("containers") or []:
+        if entry.get("name") == container:
+            value = entry.get("workingDir")
+            return value if isinstance(value, str) and value else None
+    return None
+
+
 def container_status(pod: dict[str, Any], container: str) -> dict[str, Any] | None:
     for entry in (pod.get("status") or {}).get("containerStatuses") or []:
         if entry.get("name") == container:
@@ -208,6 +217,8 @@ class Binding:
     container: str
     container_id: str
     restart_count: int
+    #: The task container's pinned ``workingDir`` (section 4), if any.
+    working_dir: str | None = None
     instance: bytes | None = None
 
     def record(self) -> dict[str, Any]:
@@ -596,6 +607,7 @@ class Lifecycle:
             )
         allocation.evidence = Evidence(provenance, ready_before, pair, observation)
         holder = allocation.holder
+        bound_container = pod_container(pod, container) or ""
         allocation.binding = Binding(
             revision=self.revision,
             server=self.server,
@@ -609,9 +621,10 @@ class Lifecycle:
             sandbox_uid=pair[0],
             pod_name=str(_meta(pod)["name"]),
             pod_uid=pair[1],
-            container=pod_container(pod, container) or "",
+            container=bound_container,
             container_id=seen[0],
             restart_count=seen[1],
+            working_dir=container_working_dir(pod, bound_container),
         )
 
     def _holder_ok(self, allocation: Allocation, phase: str) -> None:
@@ -760,38 +773,49 @@ class Lifecycle:
         if allocation.finished is not None:
             return
         allocation.finished = "rolled back"
-        with anyio.CancelScope(shield=True), anyio.move_on_after(CLEANUP_S) as scope:
-            failures: list[str] = []
-            missing_ambiguous = False
-            names = list(dict.fromkeys(allocation.intended + allocation.holder.intended))
-            for name in names:
-                url = path(CLAIMS, self.namespace, name)
-                try:
-                    claim = await self.api.get(url)
-                except ApiError as exc:
-                    if exc.not_found:
-                        if name in allocation.unresolved:
-                            missing_ambiguous = True
-                        continue
-                    failures.append(f"{name}: {exc}")
+        with anyio.CancelScope(shield=True):
+            try:
+                with anyio.move_on_after(CLEANUP_S) as scope:
+                    await self._roll_back(allocation)
+                if scope.cancelled_caught:
+                    log.error(
+                        "rolling back %s did not finish within %g s",
+                        allocation.environment,
+                        CLEANUP_S,
+                    )
+            finally:
+                # Renewals end either way, so GC can take over (12.7).
+                await allocation.holder.stop()
+
+    async def _roll_back(self, allocation: Allocation) -> None:
+        """Reconcile every recorded claim name and delete the owned ones (12.4)."""
+        failures: list[str] = []
+        missing_ambiguous = False
+        names = list(dict.fromkeys(allocation.intended + allocation.holder.intended))
+        for name in names:
+            url = path(CLAIMS, self.namespace, name)
+            try:
+                claim = await self.api.get(url)
+            except ApiError as exc:
+                if exc.not_found:
+                    if name in allocation.unresolved:
+                        missing_ambiguous = True
                     continue
-                except ApiUnavailable as exc:
+                failures.append(f"{name}: {exc}")
+                continue
+            except ApiUnavailable as exc:
+                failures.append(f"{name}: {exc}")
+                continue
+            if not self.owns(allocation, claim):
+                continue
+            try:
+                await self.api.delete(url, uid=uid_of(claim))
+            except ApiError as exc:
+                if not (exc.not_found or exc.conflict):
                     failures.append(f"{name}: {exc}")
-                    continue
-                if not self.owns(allocation, claim):
-                    continue
-                try:
-                    await self.api.delete(url, uid=uid_of(claim))
-                except ApiError as exc:
-                    if not (exc.not_found or exc.conflict):
-                        failures.append(f"{name}: {exc}")
-                except ApiUnavailable as exc:
-                    failures.append(f"{name}: {exc}")
-            await self._finish_holder(allocation, failures, fence=missing_ambiguous)
-        if scope.cancelled_caught:
-            log.error(
-                "rolling back %s did not finish within %g s", allocation.environment, CLEANUP_S
-            )
+            except ApiUnavailable as exc:
+                failures.append(f"{name}: {exc}")
+        await self._finish_holder(allocation, failures, fence=missing_ambiguous)
 
     async def retire(
         self, allocation: Allocation, *, cleanup: bool = True, wait_pod: bool = False
@@ -804,30 +828,39 @@ class Lifecycle:
         if allocation.finished is not None:
             return
         holder = allocation.holder
-        with anyio.CancelScope(shield=True), anyio.move_on_after(CLEANUP_S) as scope:
-            if not cleanup and holder.lost is None:
-                allocation.finished = "retained"
-                try:
-                    await holder.transition(RETAINED)
-                except (HolderLost, ApiError, ApiUnavailable) as exc:
-                    log.warning("could not mark %s retained: %s", holder.name, exc)
-                return
-            allocation.finished = "retired"
-            failures: list[str] = []
-            if allocation.claim_name and allocation.claim_uid:
-                url = path(CLAIMS, self.namespace, allocation.claim_name)
-                try:
-                    await self.api.delete(url, uid=allocation.claim_uid)
-                except ApiError as exc:
-                    if not (exc.not_found or exc.conflict):
-                        failures.append(str(exc))
-                except ApiUnavailable as exc:
+        allocation.finished = "retained" if not cleanup and holder.lost is None else "retired"
+        with anyio.CancelScope(shield=True):
+            try:
+                with anyio.move_on_after(CLEANUP_S) as scope:
+                    if allocation.finished == "retained":
+                        try:
+                            await holder.transition(RETAINED)
+                        except (HolderLost, ApiError, ApiUnavailable) as exc:
+                            log.warning("could not mark %s retained: %s", holder.name, exc)
+                    else:
+                        await self._retire(allocation, wait_pod=wait_pod)
+                if scope.cancelled_caught:
+                    log.error(
+                        "retiring %s did not finish within %g s", allocation.environment, CLEANUP_S
+                    )
+            finally:
+                # Renewals end either way, so GC can take over (12.7).
+                await holder.stop()
+
+    async def _retire(self, allocation: Allocation, *, wait_pod: bool) -> None:
+        failures: list[str] = []
+        if allocation.claim_name and allocation.claim_uid:
+            url = path(CLAIMS, self.namespace, allocation.claim_name)
+            try:
+                await self.api.delete(url, uid=allocation.claim_uid)
+            except ApiError as exc:
+                if not (exc.not_found or exc.conflict):
                     failures.append(str(exc))
-            if wait_pod and allocation.binding is not None and not failures:
-                await self._wait_pod_gone(allocation.binding)
-            await self._finish_holder(allocation, failures, fence=False)
-        if scope.cancelled_caught:
-            log.error("retiring %s did not finish within %g s", allocation.environment, CLEANUP_S)
+            except ApiUnavailable as exc:
+                failures.append(str(exc))
+        if wait_pod and allocation.binding is not None and not failures:
+            await self._wait_pod_gone(allocation.binding)
+        await self._finish_holder(allocation, failures, fence=False)
 
     async def _wait_pod_gone(self, binding: Binding) -> None:
         url = path(PODS, self.namespace, binding.pod_name)
@@ -861,6 +894,9 @@ class Lifecycle:
                     await holder.stop()
             elif fence:
                 await holder.fence()
+            elif holder.lost is not None:
+                # Without authority the Lease may be another worker's (12.5): GC takes it.
+                await holder.stop()
             else:
                 await holder.delete()
         except (HolderLost, ApiError, ApiUnavailable) as exc:
