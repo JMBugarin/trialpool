@@ -111,3 +111,35 @@ async def test_native_non_root_account_as_itself(nonroot_started: LauncherContai
         with pytest.raises(SandboxUserUnsupportedError):
             await sandbox.core.exec(["id"], user=user)
     assert sandbox.core.fenced is None
+
+
+SETUP_SHARED = (
+    "mkdir -m 0770 /srv/team && chgrp 2000 /srv/team"
+    " && printf shared > /srv/shared && chgrp 1500 /srv/shared && chmod 0640 /srv/shared"
+    " && printf private > /srv/private && chgrp 3000 /srv/private && chmod 0640 /srv/private"
+)
+
+
+async def check_group_file_access(container: LauncherContainer, user: str | None) -> None:
+    """File access through Pod-level groups matches ``docker exec -u``."""
+    docker("exec", "-u", "0", container.name, "sh", "-c", SETUP_SHARED)
+    exec_user = ["-u", user] if user is not None else []
+    assert docker("exec", *exec_user, container.name, "cat", "/srv/shared") == "shared"
+    denied = docker("exec", *exec_user, container.name, "cat", "/srv/private", check=False)
+    assert denied == ""
+    core = (await open_sandbox(container, default_user=None, workdir="/")).core
+    assert await core.read_file("/srv/shared", text=True, user=user) == "shared"
+    with pytest.raises(PermissionError):
+        await core.read_file("/srv/private", text=True, user=user)
+    await core.write_file("/srv/team/new", "made", user=user)
+    owner = docker("exec", container.name, "stat", "-c", "%u", "/srv/team/new").strip()
+    assert owner == "1111"
+    assert core.fenced is None
+
+
+async def test_files_use_pod_groups_as_an_explicit_user(root_started: LauncherContainer) -> None:
+    await check_group_file_access(root_started, "nonroot")
+
+
+async def test_files_use_pod_groups_as_the_native_user(nonroot_started: LauncherContainer) -> None:
+    await check_group_file_access(nonroot_started, None)
