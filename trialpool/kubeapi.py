@@ -222,14 +222,22 @@ class KubeApi:
         return await self.request("PUT", url_path, body=body)
 
     async def delete(
-        self, url_path: str, *, uid: str, propagation: str = "Background"
+        self,
+        url_path: str,
+        *,
+        uid: str,
+        resource_version: str | None = None,
+        propagation: str = "Background",
     ) -> dict[str, Any]:
-        """Delete the object only if it still has ``uid``."""
+        """Delete the object only if it still has ``uid`` (and ``resource_version``)."""
+        preconditions = {"uid": uid}
+        if resource_version is not None:
+            preconditions["resourceVersion"] = resource_version
         options = {
             "kind": "DeleteOptions",
             "apiVersion": "v1",
             "propagationPolicy": propagation,
-            "preconditions": {"uid": uid},
+            "preconditions": preconditions,
         }
         return await self.request("DELETE", url_path, body=options)
 

@@ -12,6 +12,7 @@ member, or creates a cold Sandbox when the pool has none.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import datetime
 import itertools
@@ -83,12 +84,27 @@ class Fault:
 
 
 @dataclass
+class Hold:
+    """Matching requests wait until ``release`` is set, then are served as usual.
+
+    ``arrived`` is set when the first one is waiting.
+    """
+
+    method: str
+    pattern: re.Pattern[str]
+    times: int = 1
+    release: asyncio.Event = field(default_factory=asyncio.Event)
+    arrived: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+@dataclass
 class FakeApi:
     """The API server's state and its HTTP handler."""
 
     objects: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict)
     requests: list[tuple[str, str]] = field(default_factory=list)
     faults: list[Fault] = field(default_factory=list)
+    holds: list[Hold] = field(default_factory=list)
     on_create: list[Hook] = field(default_factory=list)
     page_size: int | None = None
     _versions: itertools.count[int] = field(default_factory=lambda: itertools.count(1))
@@ -135,6 +151,12 @@ class FakeApi:
     ) -> None:
         self.faults.append(Fault(method, re.compile(pattern), status, apply, times, reason))
 
+    def hold(self, method: str, pattern: str, *, times: int = 1) -> Hold:
+        """Keep the next ``times`` matching requests waiting until the hold is released."""
+        hold = Hold(method, re.compile(pattern), times)
+        self.holds.append(hold)
+        return hold
+
     def count(self, method: str, pattern: str) -> int:
         regex = re.compile(pattern)
         return sum(1 for m, p in self.requests if m == method and regex.search(p))
@@ -158,6 +180,10 @@ class FakeApi:
         if match is None:
             return _status(404, "NotFound", f"no route for {request.path}")
         body = await request.json() if request.can_read_body else None
+        hold = self._hold(request.method, request.path)
+        if hold is not None:
+            hold.arrived.set()
+            await hold.release.wait()
         fault = self._fault(request.method, request.path)
         if fault is not None and fault.apply:
             self._serve(request, match, body)
@@ -169,6 +195,13 @@ class FakeApi:
             reason = fault.reason or _REASONS.get(fault.status, "Unknown")
             return _status(fault.status, reason, "injected failure")
         return self._serve(request, match, body)
+
+    def _hold(self, method: str, url_path: str) -> Hold | None:
+        for hold in self.holds:
+            if hold.times > 0 and hold.method == method and hold.pattern.search(url_path):
+                hold.times -= 1
+                return hold
+        return None
 
     def _fault(self, method: str, url_path: str) -> Fault | None:
         for fault in self.faults:
@@ -249,9 +282,13 @@ class FakeApi:
         current = self.get(collection, name)
         if current is None:
             return _status(404, "NotFound", f"{name} not found")
-        uid = (options.get("preconditions") or {}).get("uid")
+        preconditions = options.get("preconditions") or {}
+        uid = preconditions.get("uid")
         if uid and uid != current["metadata"]["uid"]:
             return _status(409, "Conflict", "Precondition failed: UID")
+        version = preconditions.get("resourceVersion")
+        if version and version != current["metadata"]["resourceVersion"]:
+            return _status(409, "Conflict", "Precondition failed: ResourceVersion")
         self.remove(collection, name)
         return web.json_response({"kind": "Status", "status": "Success"})
 

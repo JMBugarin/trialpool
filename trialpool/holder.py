@@ -5,8 +5,15 @@ name it as their (non-controller) owner, so deleting the Lease lets
 Kubernetes garbage-collect every claim of the attempt, including one whose
 POST lands late. The driver renews the Lease every 10 s by resourceVersion
 compare-and-swap; each acknowledged renewal allows dispatch until 30 s after
-the renewal request was sent. GC treats a live Lease as abandoned 45 s after
+the renewal request was sent. A watchdog ends authority at that deadline even
+while a renewal is still waiting for its answer, and an answer that arrives
+after the deadline is refused. GC treats a live Lease as abandoned 45 s after
 its ``renewTime``.
+
+Authority, once lost, never comes back. A holder deletes its own Lease only
+after a compare-and-swap to ``fenced`` succeeded with authority, and only that
+exact version (UID and resourceVersion preconditions); otherwise it leaves the
+Lease to GC, since it may now be another worker's.
 
 States, in the ``trialpool.sandbox.users.io/state`` annotation:
 
@@ -115,7 +122,6 @@ class Holder:
         self._lease = lease
         self._deadline = sent_at + DISPATCH_WINDOW_S
         self._lost: str | None = None
-        self._notify_loss = True
         self._finished = False
         self._lock = asyncio.Lock()
         self._renewer: asyncio.Task[None] | None = None
@@ -185,6 +191,9 @@ class Holder:
 
     @property
     def lost(self) -> str | None:
+        """Why authority was lost, also when the deadline passed unobserved."""
+        if not self._finished:
+            self._expire()
         return self._lost
 
     @property
@@ -194,22 +203,31 @@ class Holder:
 
     def check(self) -> None:
         """Raise ``HolderLost`` unless dispatch is still allowed."""
-        if self._lost is None and time.monotonic() >= self._deadline:
-            self._lose("no renewal was acknowledged within 30 s")
+        self._expire()
         if self._lost is not None:
             raise HolderLost(self._lost)
         if self._finished:
             raise HolderLost(f"holder Lease {self.name} has finished")
 
-    def _lose(self, reason: str, *, notify: bool = True) -> None:
-        """Give up authority for good; ``notify=False`` skips ``on_lost`` (own fence)."""
+    def observe(self, lease: dict[str, Any]) -> str | None:
+        """Lose authority when a Lease read elsewhere no longer proves it (12.5, 12.6)."""
+        problem = self._mismatch(lease)
+        if problem:
+            self._lose(problem)
+        return problem
+
+    def _expire(self) -> None:
+        """Lose authority for good once the dispatch deadline has passed (12.5)."""
+        if self._lost is None and time.monotonic() >= self._deadline:
+            self._lose(f"no renewal was acknowledged within {DISPATCH_WINDOW_S:g} s")
+
+    def _lose(self, reason: str) -> None:
+        """Give up authority for good."""
         if self._lost is not None:
             return
         self._lost = f"holder Lease {self.name}: {reason}"
-        self._notify_loss = notify
         self._lost_event.set()
-        if notify:
-            log.warning("%s", self._lost)
+        log.warning("%s", self._lost)
 
     def _mismatch(self, lease: dict[str, Any]) -> str | None:
         meta = lease.get("metadata") or {}
@@ -235,11 +253,18 @@ class Holder:
 
         A conflict re-reads the Lease and retries while it is still this
         holder's and live (an earlier write may have landed without its
-        answer); a change of holder, state or UID loses authority.
+        answer); a change of holder, state or UID loses authority. A write
+        is sent only with authority, and an answer that arrives after the
+        dispatch deadline, or after authority was lost meanwhile, is refused:
+        it never extends the deadline, and a ``final`` write is then reported
+        as ``HolderLost`` although it landed.
         """
         async with self._lock:
+            self._expire()
             if self._lost is not None:
                 raise HolderLost(self._lost)
+            if self._finished:
+                raise HolderLost(f"holder Lease {self.name} has finished")
             url = path(LEASES, self.namespace, self.name)
             current = self._lease
             for _ in range(3):
@@ -260,11 +285,18 @@ class Holder:
                     if problem:
                         self._lose(problem)
                         raise HolderLost(self._lost) from exc
+                    self._expire()
+                    if self._lost is not None:
+                        raise HolderLost(self._lost) from exc
                     continue
+                # Measured against the deadline from before this write.
+                self._expire()
                 if final:
                     # The holder leaves the live state on purpose.
                     self._lease = updated
                     self._finished = True
+                    if self._lost is not None:
+                        raise HolderLost(self._lost)
                     return
                 problem = self._mismatch(updated)
                 if problem:
@@ -310,37 +342,37 @@ class Holder:
         await self._update(mutate, final=True)
 
     async def delete(self) -> None:
-        """Delete this Lease by UID; Kubernetes then collects its remaining claims."""
-        await self.stop()
-        self._finished = True
-        try:
-            await self.api.delete(path(LEASES, self.namespace, self.name), uid=self.uid)
-        except ApiError as exc:
-            if not (exc.not_found or exc.conflict):
-                raise
+        """Fence the Lease by compare-and-swap, then delete exactly that version (12.4, 12.5).
 
-    async def fence(self) -> None:
-        """Fence locally and in the API, then delete the Lease (12.4)."""
-        self._lose("fenced by its holder", notify=False)
+        Kubernetes then collects the attempt's remaining claims, also one whose
+        POST lands late. Raises ``HolderLost`` without authority: the Lease is
+        left to GC. When it changed after the fence, it is left to GC too.
+        """
         await self.stop()
-        url = path(LEASES, self.namespace, self.name)
+
+        def mutate(body: dict[str, Any]) -> None:
+            body["metadata"].setdefault("annotations", {})[ANN_STATE] = FENCED
+
+        await self._update(mutate, final=True)
+        version = str(self._lease["metadata"].get("resourceVersion") or "")
         try:
-            current = await self.api.get(url)
-            if current["metadata"].get("uid") == self.uid and state_of(current) != FENCED:
-                body = copy.deepcopy(current)
-                body["metadata"].setdefault("annotations", {})[ANN_STATE] = FENCED
-                await self.api.replace(url, body)
+            await self.api.delete(
+                path(LEASES, self.namespace, self.name),
+                uid=self.uid,
+                resource_version=version or None,
+            )
         except ApiError as exc:
-            if not (exc.not_found or exc.conflict):
+            if exc.conflict:
+                log.info("holder Lease %s changed after it was fenced; left to GC", self.name)
+            elif not exc.not_found:
                 raise
-        await self.delete()
 
     # --- background renewal ----------------------------------------------------
 
     def start(self) -> None:
         """Renew every 10 s until the holder finishes or loses authority."""
         if self._renewer is None:
-            self._renewer = asyncio.create_task(self._renew_loop(), name=f"renew {self.name}")
+            self._renewer = asyncio.create_task(self._watch(), name=f"hold {self.name}")
 
     async def stop(self) -> None:
         task, self._renewer = self._renewer, None
@@ -356,33 +388,48 @@ class Holder:
     def _stopped(self) -> bool:
         return self._lost is not None or self._finished
 
-    async def _renew_loop(self) -> None:
+    async def _watch(self) -> None:
+        """Enforce the dispatch deadline independently of renewal I/O (12.5).
+
+        Renewals run in their own task, so a renewal still waiting for its
+        answer cannot hold authority past the deadline.
+        """
+        renewals = asyncio.create_task(self._renewals(), name=f"renew {self.name}")
+        try:
+            while not self._stopped():
+                self._expire()
+                if self._lost is not None:
+                    break
+                # Wakes at the deadline as it stands now; a renewal acknowledged
+                # meanwhile moves it, and the loop then waits again.
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(max(0.0, self._deadline - time.monotonic())):
+                        await self._lost_event.wait()
+        finally:
+            renewals.cancel()
+            try:
+                await renewals
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                log.exception("renewing %s failed", self.name)
+        if self._lost is not None and self.on_lost is not None:
+            try:
+                await self.on_lost(self._lost)
+            except Exception:
+                log.exception("handling the loss of %s failed", self.name)
+
+    async def _renewals(self) -> None:
         next_renewal = time.monotonic() + RENEW_INTERVAL_S
-        while not self._stopped():
-            wake = min(next_renewal, self._deadline)
-            with contextlib.suppress(TimeoutError):
-                async with asyncio.timeout(max(0.0, wake - time.monotonic())):
-                    await self._lost_event.wait()
-            if self._stopped():
-                break
-            now = time.monotonic()
-            if now >= self._deadline:
-                self._lose("no renewal was acknowledged within 30 s")
-                break
-            if now < next_renewal:
-                continue
-            next_renewal = now + RENEW_INTERVAL_S
+        while True:
+            await asyncio.sleep(max(0.0, next_renewal - time.monotonic()))
+            next_renewal = time.monotonic() + RENEW_INTERVAL_S
             try:
                 await self.renew()
             except HolderLost:
-                break
+                return
             except (ApiError, ApiUnavailable) as exc:
                 # The deadline from the last acknowledged renewal still holds;
                 # retry soon rather than after a full interval.
                 log.info("renewing %s failed: %s", self.name, exc)
                 next_renewal = min(next_renewal, time.monotonic() + 2.0)
-        if self._lost is not None and self._notify_loss and self.on_lost is not None:
-            try:
-                await self.on_lost(self._lost)
-            except Exception:
-                log.exception("handling the loss of %s failed", self.name)

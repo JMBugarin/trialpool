@@ -6,6 +6,7 @@ then abandoned: the holder stops renewing and its renewTime is moved back.
 
 from __future__ import annotations
 
+import copy
 import datetime
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -279,10 +280,10 @@ async def test_a_claim_replaced_before_its_delete_is_skipped(
     allocation = await leftover(cluster)
     delete = cluster.kube.delete
 
-    async def replaced_first(url_path: str, *, uid: str) -> None:
+    async def replaced_first(url_path: str, **options: Any) -> None:
         if "sandboxclaims" in url_path:
             cluster.api.update(CLAIMS_PATH, allocation.claim_name or "", _new_uid)
-        await delete(url_path, uid=uid)
+        await delete(url_path, **options)
 
     monkeypatch.setattr(cluster.kube, "delete", replaced_first)
     report = await Collector(cluster.kube, NS).run(run_id=RUN)
@@ -310,6 +311,96 @@ def _other_scope(lease: dict[str, Any]) -> None:
 def _unlisted(lease: dict[str, Any]) -> None:
     # Not selected by the run label, but still the claims' owner by name and UID.
     lease["metadata"]["labels"][LABEL_RUN] = "0" * 16
+
+
+# --- every dependent of a Lease is accounted for (12.7) ------------------------------------
+
+
+def _sibling(cluster: Cluster, allocation: Allocation, change: Any = None) -> str:
+    """Another claim of the same holder generation, as a late POST of slot 1 leaves it."""
+    claim = copy.deepcopy(cluster.api.get(CLAIMS_PATH, allocation.claim_name or "") or {})
+    meta = claim["metadata"]
+    meta["name"] = allocation.identity.claim_name(1)
+    del meta["uid"]
+    if change is not None:
+        change(meta)
+    cluster.api.add(CLAIMS_PATH, claim)
+    return str(meta["name"])
+
+
+def _bad_sample(meta: dict[str, Any]) -> None:
+    meta["labels"][LABEL_SAMPLE] = "0" * 16
+
+
+def _no_run_label(meta: dict[str, Any]) -> None:
+    del meta["labels"][LABEL_RUN]
+
+
+@pytest.mark.parametrize("change", [_bad_sample, _no_run_label], ids=["label", "run-label"])
+async def test_a_claim_failing_verification_keeps_its_lease(cluster: Cluster, change: Any) -> None:
+    allocation = await leftover(cluster)
+    claim, lease = allocation.claim_name or "", allocation.holder.name
+    cluster.api.update(CLAIMS_PATH, claim, lambda c: change(c["metadata"]))
+    report = await Collector(cluster.kube, NS).run(run_id=RUN)
+    assert report.exit_code == 2
+    # Deleting the Lease would let Kubernetes collect the unverified claim.
+    assert cluster.claims() == [claim]
+    assert cluster.leases() == [lease]
+    assert state_of(cluster.api.items(LEASES_PATH)[0]) == FENCED
+    lines = [str(line) for line in report.lines]
+    assert lines[-1] == f"lease {lease}: kept (fenced; a claim of it was skipped)"
+    skipped = [line for line in lines if line.startswith(f"claim {claim}: skipped (not verified")]
+    assert len(skipped) == 1
+    assert "DELETE" not in [m for m, _ in cluster.writes()]
+
+
+async def test_a_lease_changed_after_its_fence_is_kept(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    allocation = await leftover(cluster)
+    lease = allocation.holder.name
+    delete = cluster.kube.delete
+
+    async def changed_first(url_path: str, **options: Any) -> dict[str, Any]:
+        if url_path.endswith(f"/leases/{lease}"):
+            cluster.api.update(LEASES_PATH, lease, lambda o: o["metadata"]["labels"].update(x="y"))
+        return await delete(url_path, **options)
+
+    monkeypatch.setattr(cluster.kube, "delete", changed_first)
+    report = await Collector(cluster.kube, NS).run(run_id=RUN)
+    assert report.exit_code == 2
+    assert str(report.lines[-1]) == f"lease {lease}: skipped (changed before it was deleted)"
+    assert cluster.leases() == [lease]
+
+
+async def test_inspect_cleanup_covers_the_whole_holder_generation(
+    cluster: Cluster, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first = await leftover(cluster, 1)
+    sibling = _sibling(cluster, first)
+    second = await leftover(cluster, 2)
+    await TrialpoolSandboxEnvironment.cli_cleanup(first.claim_name)
+    assert cluster.claims() == [second.claim_name]
+    assert cluster.leases() == [second.holder.name]
+    out = capsys.readouterr().out
+    assert f"claim {first.claim_name}: deleted" in out
+    assert f"claim {sibling}: deleted" in out
+
+
+async def test_inspect_cleanup_keeps_the_lease_of_an_unverified_sibling(
+    cluster: Cluster, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first = await leftover(cluster, 1)
+    sibling = _sibling(cluster, first, _bad_sample)
+    with pytest.raises(SystemExit) as exc:
+        await TrialpoolSandboxEnvironment.cli_cleanup(first.claim_name)
+    assert exc.value.code == 2
+    assert cluster.claims() == [sibling]
+    assert cluster.leases() == [first.holder.name]
+    out = capsys.readouterr().out
+    assert f"claim {first.claim_name}: deleted" in out
+    assert f"claim {sibling}: skipped (not verified" in out
+    assert f"lease {first.holder.name}: kept" in out
 
 
 @pytest.mark.parametrize(

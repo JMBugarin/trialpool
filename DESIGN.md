@@ -1311,13 +1311,17 @@ their owner is gone.
 
 On failed or cancelled sample initialization, stop sending new POSTs.
 In a shielded 30 s scope, reconcile every recorded intended name, even
-if its POST reply was lost. Delete only exact owned Claim UIDs. If a GET
-still gives 404 for an ambiguous POST, fence and delete that attempt's
-Lease to allow Kubernetes GC to collect a late ownerless dependent.
-Track remaining failures via the Lease/claim annotations, explicit GC
-and hard expiry. Never delete another allocation's slot. Rollback and
-retirement stop the holder's renewals when they end, also when their
-30 s budget runs out first, so GC can take over the Lease.
+if its POST reply was lost. Delete only exact owned Claim UIDs. Then
+finish with the Lease as 12.5 requires: with authority, fence it by
+compare-and-swap and delete exactly that version, which also lets
+Kubernetes GC collect a late dependent of an ambiguous POST that still
+reads as 404; without authority, leave it to GC. When a claim could not
+be reconciled or deleted, transition the Lease to `released` instead
+(also only with authority). Track remaining failures via the Lease/claim
+annotations, explicit GC and hard expiry. Never delete another
+allocation's slot. Rollback and retirement stop the holder's renewals
+when they end, also when their 30 s budget runs out first, so GC can
+take over the Lease.
 
 ### 12.5 Lifetime and holder fencing
 
@@ -1337,11 +1341,22 @@ resourceVersion compare-and-swap on the same UID, holder and live state.
 A successful acknowledgement gives a local monotonic dispatch deadline
 30 seconds after the renewal request was sent. Suspend dispatch when
 that deadline passes, a renewal CAS loses to a new holder/state or
-a Lease cannot be verified. A response that arrives after loss of
-authority never reactivates a holder. On loss, fence locally, cancel
-active sessions and retire or roll back known owned claims. A holder
-without authority leaves its Lease to GC: it may now be another
-worker's. GC uses
+a Lease cannot be verified. A watchdog enforces the deadline apart from
+renewal I/O: authority ends when it passes, also while a renewal still
+waits for its answer, and any check of authority (dispatch, binding
+verification, cleanup) also ends it once the deadline has passed. A
+response that arrives after loss of authority, or after the deadline in
+force when it arrived, never reactivates a holder or extends the
+deadline. A binding check that reads a Lease no longer proving this
+holder (UID, deletion, holder identity, attempt token or state) ends
+authority too, and the check repeats the deadline test after its reads.
+On loss, fence locally, cancel active sessions and retire or roll back
+known owned claims. A holder without authority leaves its Lease to GC:
+it may now be another worker's. A holder deletes its own Lease only
+after a compare-and-swap to `fenced` that it sent with authority and
+that was acknowledged before the deadline, and then only that version
+(UID and resourceVersion preconditions); when the delete conflicts, the
+fenced Lease is left to GC. GC uses
 `renewTime + 45s` as its UTC cutoff; venue preflight requires driver
 and cleanup clocks within two seconds of UTC and excludes a venue that
 cannot bound clock uncertainty. If liveness cannot be established,
@@ -1420,7 +1435,8 @@ liveness on conflict, then re-GET the Claim and check UID/ownership
 before deleting. A renewing or reconnecting holder that wins first
 prevents ordinary GC. A worker cannot reenter a fenced generation.
 Delete the verified fenced Lease after its Claim sweep so a delayed
-POST still names a missing owner. `--force` permits fencing a live
+POST still names a missing owner, with UID and resourceVersion
+preconditions from the fence; a Lease changed after its fence is kept. `--force` permits fencing a live
 holder, with the same identity, CAS and UID checks. `--dry-run` does
 no writes. Exit code 2 reports selected active/unknown holders that
 prevent full cleanup. List live skips explicitly.
@@ -1436,7 +1452,13 @@ to three times when the Lease changed for another reason. A claim that
 changed between selection and its delete (UID, owner UID or coherence)
 is skipped, and the fenced Lease is then kept: deleting the owner would
 let Kubernetes collect a claim GC did not verify, and the next pass
-finds the generation fenced. Exit code 0 means everything selected was
+finds the generation fenced. For the same reason every claim of the
+namespace is listed, not only labelled ones, and a Lease is deleted only
+when each listed claim that names it as owner (by UID) was verified and
+deleted or is already being deleted; a claim that fails verification,
+or lacks the run label, keeps its fenced Lease and is reported. Objects
+of other kinds that name a holder Lease are outside this check: only
+claims do so by design. Exit code 0 means everything selected was
 deleted (or already gone), 2 that something selected was left (live,
 unverified, changed, or an unknown ID), and 1 a kubeconfig or API
 failure, after printing what was done until then.
@@ -1444,8 +1466,10 @@ failure, after printing what was done until then.
 `inspect sandbox cleanup trialpool [ID]` runs the same ownership,
 liveness and fencing checks with the current kubeconfig context and its
 namespace (`default` when unset), and exits the same way. ID limits it
-to one verified claim name and that claim's holder generation; an ID
-that names no managed claim exits 2. Without ID, scan only managed
+to one verified claim name and that claim's holder generation: the
+generation's other claims are verified and deleted with it, and one that
+fails verification keeps the fenced Lease (exit 2). An ID that names no
+managed claim exits 2. Without ID, scan only managed
 claims and holder Leases in that context/namespace, of any run. Neither
 form overrides a live holder; the operator can use explicit
 `trialpool gc --run-id ... --force` for that.
@@ -1874,19 +1898,32 @@ Implemented so far:
   passed through), lifetime checks before each retry and after a slot
   wait, timeouts beyond the wire limit, a file ETIMEDOUT that stays a
   plain `OSError`, and deadlines or cancellations after undelivered input.
+- `tests/unit/test_holder.py` covers holder authority (12.5): loss at the
+  deadline while a renewal is held unanswered, a late answer that neither
+  extends the deadline nor restores authority, an unobserved deadline, a
+  Lease read elsewhere that shows another holder, and the Lease delete:
+  fenced by compare-and-swap first, refused without authority, left when
+  another holder took the Lease before or after the fence, and not sent
+  after a fence answered past the deadline. The holder's clock is moved
+  by the test where the outcome depends on the deadline.
 - `tests/unit/test_lifecycle.py` runs claims, holder Leases, binding,
   rollback and retirement against `tests/unit/kube_fake.py`, an in-memory
   API server with agent-sandbox's claim binding (warm adoption and cold
-  creation), owner-based garbage collection and injected faults before or
-  after a request takes effect.
+  creation), owner-based garbage collection, injected faults before or
+  after a request takes effect, and requests held until the test releases
+  them. It includes a binding check whose reads straddle the deadline,
+  a Lease taken over by another holder (authority lost, the Lease left),
+  takeovers before and after the retirement's fence, and an ambiguous
+  POST rolled back without authority.
 - `tests/unit/test_provider.py` runs the provider over the same fake API,
   with each bound pod's sessions served by the scripted launcher
   (`tests/unit/launcher_fake.py`, shared with `test_core.py`). It covers
   the returned order, the default user on every call, the sample file
   (content, user, path), sample data validation before any request, the
   reserved path and its ancestors, the template's working directory,
-  rollback of every environment after a probe failure, a pool miss, a
-  binding change during the first probe, a failed sample-data write, a
+  rollback of every environment after a probe failure, a pool miss
+  (held until the warm environment's first probe has finished, so the
+  order is fixed), a binding change during the first probe, a failed sample-data write, a
   root default user under `hardened`, and a cancelled `sample_init`;
   fences that hold until the pod is gone, holder loss (the Lease left to
   GC), sessions still open at cleanup, `task_init`'s read-only pool
@@ -1902,8 +1939,12 @@ Implemented so far:
   run, token, labels, owners, state, an unlisted Lease, a claim naming
   another holder), CAS conflicts (a renewal that wins, an unrelated change
   retried, a Lease that keeps changing, a Lease deleted meanwhile), claims
-  changed or replaced before their delete (the fenced Lease kept), API
-  failures, and both entry points' output, exit codes and namespaces.
+  changed or replaced before their delete (the fenced Lease kept), claims
+  of a Lease that fail verification or lack the run label (the fenced
+  Lease kept), a Lease changed after its fence, cleanup by ID over the
+  whole holder generation (a verified sibling deleted, an unverified one
+  keeping the Lease), API failures, and both entry points' output, exit
+  codes and namespaces.
 - `tests/contract` (`TRIALPOOL_CONTRACT=1`) runs Inspect's unchanged
   self-check against the real launcher through
   `docker exec -i CONTAINER /.trialpool/launcher serve`. Containers start

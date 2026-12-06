@@ -39,7 +39,7 @@ from trialpool.core import CoreSettings, SandboxCore
 from trialpool.errors import ConfigurationError, InfraError, PoolMissError, TransportError
 from trialpool.holder import FENCED, RETAINED, state_of
 from trialpool.identity import ANN_SAMPLE, ANN_STATE
-from trialpool.kubeapi import CLAIMS, LEASES, PODS, path
+from trialpool.kubeapi import CLAIMS, LEASES, PODS, WARM_POOLS, path
 from trialpool.lifecycle import Binding
 from trialpool.provider import TrialpoolSandboxEnvironment as Env
 
@@ -405,7 +405,16 @@ async def test_a_failing_environment_rolls_back_the_sample(rig: Rig) -> None:
 async def test_a_pool_miss_rolls_back_every_environment(rig: Rig) -> None:
     rig.controller.add_pool("pool-a", 1)
     rig.controller.add_pool("pool-b", 0)
-    rig.scripts["pool-a"] = [probe_script()]
+    # The miss comes after the warm environment's first probe, so the outcome
+    # does not depend on how far that probe got when the miss cancelled it.
+    miss = rig.api.hold("GET", rf"^{path(WARM_POOLS, NS, 'pool-b')}$")
+    probe = probe_script()
+
+    async def probe_then_miss(side: Launcher) -> None:
+        await probe(side)
+        miss.release.set()
+
+    rig.scripts["pool-a"] = [probe_then_miss]
     rig.scripts["pool-b-cold"] = [probe_script()]
     cfg = config(
         environments={

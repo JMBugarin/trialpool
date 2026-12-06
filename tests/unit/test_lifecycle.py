@@ -7,6 +7,7 @@ server with agent-sandbox's claim binding.
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,10 +17,11 @@ import pytest
 import pytest_asyncio
 
 from tests.unit.kube_fake import POOL_LABEL, Controller, FakeApi, write_kubeconfig
+from trialpool import holder as holder_mod
 from trialpool import lifecycle as lc
 from trialpool.config import EnvironmentSpec, TrialpoolConfig
 from trialpool.errors import ConfigurationError, InfraError, PoolMissError
-from trialpool.holder import LIVE, RETAINED, state_of
+from trialpool.holder import FENCED, LIVE, RETAINED, state_of
 from trialpool.identity import ANN_ATTEMPT, ANN_IDENTITY, ANN_INTENDED, ANN_SCOPE, Identity
 from trialpool.kube import KubeAccess
 from trialpool.kubeapi import (
@@ -468,3 +470,114 @@ async def test_retiring_without_cleanup_retains_the_claim(cluster: Cluster) -> N
     assert len(cluster.claims()) == 1
     with pytest.raises(BindingError):
         await life.verify(allocation)
+
+
+# --- holder authority around verification and retirement (12.5, 12.6) ----------------------
+
+
+class Clock:
+    """``time.monotonic`` for the holder, moved forward by the test."""
+
+    def __init__(self) -> None:
+        self.offset = 0.0
+
+    def monotonic(self) -> float:
+        return time.monotonic() + self.offset
+
+
+def _take_over(lease: dict[str, Any]) -> None:
+    lease["spec"]["holderIdentity"] = "trialpool/another-worker"
+
+
+async def test_verify_checks_the_deadline_again_after_its_reads(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = Clock()
+    monkeypatch.setattr(holder_mod, "time", clock)
+    cluster.controller.add_pool("pool", 1)
+    life = cluster.lifecycle()
+    allocation = await life.allocate("default", identity())
+    lease_get = cluster.api.hold("GET", rf"^{LEASES_PATH}/")
+    check = asyncio.create_task(life.verify(allocation))
+    await asyncio.wait_for(lease_get.arrived.wait(), 5)
+    # The deadline passes while the binding is being read.
+    clock.offset += holder_mod.DISPATCH_WINDOW_S + 1
+    lease_get.release.set()
+    with pytest.raises(BindingError, match="no renewal was acknowledged") as info:
+        await check
+    assert info.value.fence
+    await life.retire(allocation)
+    # The claim goes by its exact UID; the Lease is left to GC.
+    assert cluster.claims() == []
+    assert [state_of(lease) for lease in cluster.leases()] == [LIVE]
+
+
+async def test_a_lease_taken_by_another_holder_ends_authority_and_stays(
+    cluster: Cluster,
+) -> None:
+    cluster.controller.add_pool("pool", 1)
+    life = cluster.lifecycle()
+    allocation = await life.allocate("default", identity())
+    cluster.api.update(LEASES_PATH, allocation.holder.name, _take_over)
+    with pytest.raises(BindingError, match="no longer held"):
+        await life.verify(allocation)
+    assert allocation.holder.lost is not None
+    assert "another holder took it" in allocation.holder.lost
+    await life.retire(allocation)
+    assert cluster.claims() == []
+    (lease,) = cluster.leases()
+    assert lease["spec"]["holderIdentity"] == "trialpool/another-worker"
+    assert state_of(lease) == LIVE
+
+
+@pytest.mark.parametrize("moment", ["before the fence", "after the fence"])
+async def test_retirement_leaves_a_lease_taken_over_meanwhile(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch, moment: str
+) -> None:
+    cluster.controller.add_pool("pool", 1)
+    life = cluster.lifecycle()
+    allocation = await life.allocate("default", identity())
+    name = allocation.holder.name
+    replace, delete = cluster.kube.replace, cluster.kube.delete
+
+    async def replace_after_takeover(url_path: str, body: dict[str, Any]) -> dict[str, Any]:
+        if url_path.endswith(f"/{name}") and moment == "before the fence":
+            cluster.api.update(LEASES_PATH, name, _take_over)
+        return await replace(url_path, body)
+
+    async def delete_after_takeover(url_path: str, **options: Any) -> dict[str, Any]:
+        if url_path.endswith(f"/{name}") and moment == "after the fence":
+            cluster.api.update(LEASES_PATH, name, _take_over)
+        return await delete(url_path, **options)
+
+    monkeypatch.setattr(cluster.kube, "replace", replace_after_takeover)
+    monkeypatch.setattr(cluster.kube, "delete", delete_after_takeover)
+    await life.retire(allocation)
+    assert cluster.claims() == []
+    (lease,) = cluster.leases()
+    assert lease["spec"]["holderIdentity"] == "trialpool/another-worker"
+    expected = LIVE if moment == "before the fence" else FENCED
+    assert state_of(lease) == expected
+
+
+async def test_an_unresolved_create_without_authority_leaves_the_lease(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cluster.controller.add_pool("pool", 1)
+    cluster.api.fail("POST", rf"^{CLAIMS_PATH}$", 0, times=lc.POST_ATTEMPTS)
+    create = cluster.kube.create
+
+    async def taken_over(url_path: str, body: dict[str, Any]) -> dict[str, Any]:
+        if url_path == CLAIMS_PATH:
+            (lease,) = cluster.leases()
+            cluster.api.update(LEASES_PATH, lease["metadata"]["name"], _take_over)
+        return await create(url_path, body)
+
+    monkeypatch.setattr(cluster.kube, "create", taken_over)
+    life = cluster.lifecycle()
+    with pytest.raises(InfraError):
+        await life.allocate("default", identity())
+    # The rollback's fence conflicts with the new holder, so nothing is deleted.
+    (lease,) = cluster.leases()
+    assert lease["spec"]["holderIdentity"] == "trialpool/another-worker"
+    assert state_of(lease) == LIVE

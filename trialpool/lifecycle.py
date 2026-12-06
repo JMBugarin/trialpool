@@ -12,7 +12,8 @@ One :class:`Allocation` is one environment's allocation attempt:
    again before it opens a session (12.6).
 
 A failure rolls the attempt back: every recorded claim name is reconciled
-and exact owned claim UIDs are deleted, then the Lease (12.4).
+and exact owned claim UIDs are deleted, then the Lease if the holder still
+has authority (12.4, 12.5).
 """
 
 from __future__ import annotations
@@ -765,9 +766,17 @@ class Lifecycle:
             raise BindingError(
                 f"cannot verify the binding: {exc}", kind="connect", fence=False, retryable=True
             ) from exc
-        problem = binding_problem(binding, claim, sandbox, pod, lease, allocation.holder.holder_id)
+        holder = allocation.holder
+        # A Lease that no longer proves this holder ends its authority (12.5).
+        holder.observe(lease)
+        problem = binding_problem(binding, claim, sandbox, pod, lease, holder.holder_id)
         if problem:
             raise BindingError(f"binding check failed: {problem}")
+        try:
+            # The deadline may have passed while the objects were read.
+            holder.check()
+        except HolderLost as exc:
+            raise BindingError(str(exc), kind="binding") from exc
 
     # --- rollback and retirement -----------------------------------------------------------
 
@@ -791,9 +800,13 @@ class Lifecycle:
                 await allocation.holder.stop()
 
     async def _roll_back(self, allocation: Allocation) -> None:
-        """Reconcile every recorded claim name and delete the owned ones (12.4)."""
+        """Reconcile every recorded claim name and delete the owned ones (12.4).
+
+        An ambiguous POST that still reads as missing may land later; deleting
+        the Lease, which every finish with authority does, lets Kubernetes
+        collect it.
+        """
         failures: list[str] = []
-        missing_ambiguous = False
         names = list(dict.fromkeys(allocation.intended + allocation.holder.intended))
         for name in names:
             url = path(CLAIMS, self.namespace, name)
@@ -801,8 +814,6 @@ class Lifecycle:
                 claim = await self.api.get(url)
             except ApiError as exc:
                 if exc.not_found:
-                    if name in allocation.unresolved:
-                        missing_ambiguous = True
                     continue
                 failures.append(f"{name}: {exc}")
                 continue
@@ -818,7 +829,7 @@ class Lifecycle:
                     failures.append(f"{name}: {exc}")
             except ApiUnavailable as exc:
                 failures.append(f"{name}: {exc}")
-        await self._finish_holder(allocation, failures, fence=missing_ambiguous)
+        await self._finish_holder(allocation, failures)
 
     async def retire(
         self, allocation: Allocation, *, cleanup: bool = True, wait_pod: bool = False
@@ -863,7 +874,7 @@ class Lifecycle:
                 failures.append(str(exc))
         if wait_pod and allocation.binding is not None and not failures:
             await self._wait_pod_gone(allocation.binding)
-        await self._finish_holder(allocation, failures, fence=False)
+        await self._finish_holder(allocation, failures)
 
     async def _wait_pod_gone(self, binding: Binding) -> None:
         url = path(PODS, self.namespace, binding.pod_name)
@@ -880,9 +891,8 @@ class Lifecycle:
                 return
             await anyio.sleep(POLL_S * 4)
 
-    async def _finish_holder(
-        self, allocation: Allocation, failures: list[str], *, fence: bool
-    ) -> None:
+    async def _finish_holder(self, allocation: Allocation, failures: list[str]) -> None:
+        """Release or delete the Lease, each only by an authority-checked CAS (12.5)."""
         holder = allocation.holder
         try:
             if failures:
@@ -891,18 +901,14 @@ class Lifecycle:
                     allocation.environment,
                     "; ".join(failures),
                 )
-                if holder.lost is None:
-                    await holder.transition(RELEASED)
-                else:
-                    await holder.stop()
-            elif fence:
-                await holder.fence()
-            elif holder.lost is not None:
-                # Without authority the Lease may be another worker's (12.5): GC takes it.
-                await holder.stop()
+                await holder.transition(RELEASED)
             else:
                 await holder.delete()
-        except (HolderLost, ApiError, ApiUnavailable) as exc:
+        except HolderLost as exc:
+            # Without authority the Lease may be another worker's (12.5): GC takes it.
+            await holder.stop()
+            log.info("leaving holder Lease %s to GC: %s", holder.name, exc)
+        except (ApiError, ApiUnavailable) as exc:
             await holder.stop()
             log.warning("could not finish holder Lease %s: %s", holder.name, exc)
 

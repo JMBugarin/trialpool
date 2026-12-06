@@ -13,9 +13,14 @@ renewed within the last 45 s is skipped unless forced. Otherwise the Lease
 is first fenced for good by compare-and-swap on its resourceVersion and UID;
 a conflict re-reads it and checks identity and liveness again. Each claim is
 read again and deleted only with its UID and owner unchanged, and the
-fenced Lease is deleted last, so a delayed POST still names a missing owner.
-If a claim changed and was skipped, the fenced Lease is kept: deleting it
-would let Kubernetes collect a claim GC did not verify.
+fenced Lease is deleted last (UID and resourceVersion preconditions), so a
+delayed POST still names a missing owner.
+
+Deleting a Lease lets Kubernetes collect every object that names it as
+owner, so GC lists every claim of the namespace, not only selected ones,
+and deletes a Lease only when each claim that names it was verified and
+deleted. Otherwise the fenced Lease is kept and the pass exits 2: a claim
+that changed, failed verification, or lacks the run label stays.
 A claim whose owner Lease (by UID) no longer exists is deleted with the
 same checks: no worker can recreate that UID.
 """
@@ -173,6 +178,19 @@ def _owner_uid(claim: dict[str, Any]) -> str:
     return str((_meta(claim).get("ownerReferences") or [{}])[0].get("uid") or "")
 
 
+def _lease_owners(obj: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        ref
+        for ref in _meta(obj).get("ownerReferences") or []
+        if ref.get("kind") == "Lease" and ref.get("apiVersion") == "coordination.k8s.io/v1"
+    ]
+
+
+def _lease_owner_uids(obj: dict[str, Any]) -> set[str]:
+    """The UIDs of every Lease ``obj`` names as an owner."""
+    return {str(ref["uid"]) for ref in _lease_owners(obj) if ref.get("uid")}
+
+
 def _pair_problem(lease: dict[str, Any], claim: dict[str, Any]) -> str | None:
     if _uid(lease) != _owner_uid(claim):
         return "its owner UID is not the Lease's"
@@ -203,6 +221,10 @@ class Collector:
         self.scope = claim_scope(self.server, namespace)
         self.report = Report(self.server, namespace)
         self.run_id: str | None = None
+        #: Every listed claim that names a Lease UID as owner, selected or not.
+        self._dependents: dict[str, list[dict[str, Any]]] = {}
+        #: Claim UIDs already reported as skipped.
+        self._reported: set[str] = set()
 
     # --- selection -------------------------------------------------------------------
 
@@ -210,24 +232,39 @@ class Collector:
         """Clean up one run's objects, every managed object, or one claim's generation."""
         self.run_id = run_id
         selector = f"{LABEL_RUN}={run_label(run_id)}" if run_id is not None else LABEL_RUN
-        # Claims first: a holder Lease always exists before its claims (12.3).
-        claims = await self.api.list_items(path(CLAIMS, self.namespace), label_selector=selector)
+        # Claims first: a holder Lease always exists before its claims (12.3). All
+        # claims, since a Lease's dependents may lack the run label.
+        every = await self.api.list_items(path(CLAIMS, self.namespace))
         leases = await self.api.list_items(path(LEASES, self.namespace), label_selector=selector)
+        for item in every:
+            for uid in _lease_owner_uids(item):
+                self._dependents.setdefault(uid, []).append(item)
+        selected = [c for c in every if self._selected(c)]
+        if claim is not None:
+            target = next((c for c in selected if _meta(c).get("name") == claim), None)
+            if target is None:
+                self._line("claim", claim, "not found", "no managed claim of that name")
+                self.report.blocked += 1
+                return self.report
+            problem = claim_problem(target, self.scope, run_id)
+            if problem:
+                self._unverified("claim", claim, problem, target)
+                return self.report
+            # The whole holder generation: its other claims are verified too.
+            owner_name = _meta(target)["ownerReferences"][0]["name"]
+            selected = [
+                c for c in selected if any(r.get("name") == owner_name for r in _lease_owners(c))
+            ]
         generations: dict[str, _Generation] = {}
-        for item in claims:
+        for item in selected:
             name = str(_meta(item).get("name"))
-            if claim is not None and name != claim:
-                continue
             problem = claim_problem(item, self.scope, run_id)
             if problem:
-                self._unverified("claim", name, problem)
+                self._unverified("claim", name, problem, item)
                 continue
             owner = _meta(item)["ownerReferences"][0]
             generation = generations.setdefault(owner["name"], _Generation(owner["name"]))
             generation.claims.append(item)
-        if claim is not None and not generations and not self.report.lines:
-            self._line("claim", claim, "not found", "no managed claim of that name")
-            self.report.blocked += 1
         for item in leases:
             name = str(_meta(item).get("name"))
             if claim is not None and name not in generations:
@@ -270,12 +307,43 @@ class Collector:
         if fenced is None:
             return
         swept = [await self._delete_claim(claim, owner_uid=_uid(fenced)) for claim in claims]
-        if not all(swept):
-            # Deleting the owner would let Kubernetes collect a claim GC could not
+        others = self._other_dependents(_uid(fenced), claims)
+        if not all(swept) or others:
+            # Deleting the owner would let Kubernetes collect a claim GC did not
             # verify; the fenced Lease stays for the next pass.
-            self._line("lease", generation.name, "kept", "fenced; a claim of it was skipped")
+            for item in others:
+                problem = claim_problem(item, self.scope, self.run_id)
+                self._unverified(
+                    "claim", str(_meta(item).get("name")), problem or "not selected", item
+                )
+            action = "would keep" if self.dry_run else "kept"
+            self._line("lease", generation.name, action, "fenced; a claim of it was skipped")
             return
-        await self._delete("lease", generation.name, path(LEASES, self.namespace), _uid(fenced))
+        await self._delete(
+            "lease",
+            generation.name,
+            path(LEASES, self.namespace),
+            _uid(fenced),
+            resource_version=str(_meta(fenced).get("resourceVersion") or "") or None,
+        )
+
+    def _other_dependents(
+        self, lease_uid: str, claims: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Listed claims naming the Lease as owner that this generation did not verify."""
+        verified = {_uid(c) for c in claims}
+        return [
+            item
+            for item in self._dependents.get(lease_uid, [])
+            if _uid(item) not in verified and not _meta(item).get("deletionTimestamp")
+        ]
+
+    def _selected(self, claim: dict[str, Any]) -> bool:
+        """The run-label prefilter: this run's label, or any run label."""
+        labels = _meta(claim).get("labels") or {}
+        if self.run_id is None:
+            return LABEL_RUN in labels
+        return labels.get(LABEL_RUN) == run_label(self.run_id)
 
     async def _read_lease(self, name: str) -> dict[str, Any] | None:
         try:
@@ -364,20 +432,31 @@ class Collector:
             return False
         return await self._delete("claim", name, path(CLAIMS, self.namespace), _uid(current))
 
-    async def _delete(self, kind: str, name: str, collection: str, uid: str) -> bool:
-        """Delete by name and UID; False when the object was replaced meanwhile."""
+    async def _delete(
+        self,
+        kind: str,
+        name: str,
+        collection: str,
+        uid: str,
+        *,
+        resource_version: str | None = None,
+    ) -> bool:
+        """Delete by name and UID (and resourceVersion); False when it changed meanwhile."""
         if self.dry_run:
             self._line(kind, name, "would delete")
             return True
         try:
-            await self.api.delete(f"{collection}/{name}", uid=uid)
+            await self.api.delete(
+                f"{collection}/{name}", uid=uid, resource_version=resource_version
+            )
         except ApiError as exc:
             if exc.not_found:
                 self._line(kind, name, "gone")
                 return True
             if exc.conflict:
                 self.report.blocked += 1
-                self._line(kind, name, "skipped", "replaced before it was deleted")
+                what = "changed" if resource_version else "replaced"
+                self._line(kind, name, "skipped", f"{what} before it was deleted")
                 return False
             raise
         self._line(kind, name, "deleted")
@@ -388,7 +467,14 @@ class Collector:
     def _line(self, kind: str, name: str, action: str, detail: str = "") -> None:
         self.report.lines.append(Line(kind, name, action, detail))
 
-    def _unverified(self, kind: str, name: str, problem: str) -> None:
+    def _unverified(
+        self, kind: str, name: str, problem: str, obj: dict[str, Any] | None = None
+    ) -> None:
+        """Report an object GC leaves alone, each claim once."""
+        if obj is not None:
+            if _uid(obj) in self._reported:
+                return
+            self._reported.add(_uid(obj))
         self.report.blocked += 1
         self._line(kind, name, "skipped", f"not verified: {problem}")
 
