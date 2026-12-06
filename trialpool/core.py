@@ -390,11 +390,24 @@ class _Session:
     # --- the session ----------------------------------------------------------
 
     async def run(self) -> None:
-        """Run the session. Raises only the caller's cancellation."""
+        """Run the session. Raises only the caller's cancellation.
+
+        However the caller's cancellation lands, the session's outcome is
+        assessed first and fences the environment when it must (7.6).
+        """
         self.core._active.add(self)
         try:
             with self.scope:
                 await self._run()
+        except anyio.get_cancelled_exc_class():
+            self.cancelled = True
+            with anyio.CancelScope(shield=True):
+                verdict = self.assess()
+                if verdict.fence:
+                    await self.core.fence(
+                        verdict.failure or "session lost", verdict.kind, origin=self
+                    )
+            raise
         finally:
             self.core._active.discard(self)
 
@@ -432,18 +445,16 @@ class _Session:
                     self.cancelled = True
                     with anyio.CancelScope(shield=True):
                         await self._cancel_and_drain()
-                        verdict = self.assess()
-                        if verdict.fence:
-                            await self.core.fence(
-                                verdict.failure or "session lost", verdict.kind, origin=self
-                            )
                     raise
                 finally:
                     self._readers.cancel()
                     self._stderr_scope.cancel()
         finally:
             with anyio.CancelScope(shield=True):
-                await self.proc.abort()
+                try:
+                    await self.proc.abort()
+                except Exception as exc:
+                    log.warning("tearing down the launcher session failed: %s", exc)
 
     async def _protocol(self, start: float) -> None:
         core, op = self.core, self.op
@@ -470,10 +481,7 @@ class _Session:
         if self.result is not None:
             return
         if core.before_header is not None:
-            try:
-                await core.before_header()
-            except Exception as exc:
-                raise _HostAbort(f"binding check before HEADER failed: {exc}", "binding") from exc
+            await self._check_binding(core.before_header)
         budget_ms = core.budget_ms(op)
         if budget_ms <= 0:
             raise _HostAbort(
@@ -511,6 +519,30 @@ class _Session:
             lambda: self.result is not None, self.deadline or time.monotonic(), "RESULT"
         )
 
+    async def _check_binding(self, check: BeforeHeader) -> None:
+        """Revalidate the binding after READY, within the phase limit (12.6)."""
+        try:
+            with anyio.fail_after(PHASE_S):
+                await check()
+        except TimeoutError:
+            raise _HostAbort(
+                "binding check before HEADER timed out", "binding", transient=True, timeout=True
+            ) from None
+        except TransportError as exc:
+            reason = f"binding check before HEADER failed: {exc}"
+            if exc.kind == "instance_mismatch":
+                # A replaced instance fences before any effect (12.6).
+                await self.core.fence(reason, "instance_mismatch", origin=self)
+            raise _HostAbort(reason, exc.kind, transient=exc.retryable) from exc
+        except Exception as exc:
+            raise _HostAbort(f"binding check before HEADER failed: {exc}", "binding") from exc
+
+    def _check_deadline(self) -> None:
+        if time.monotonic() >= self.deadline:
+            raise _HostAbort(
+                "no RESULT from the launcher in time", "no_response", transient=True, timeout=True
+            )
+
     async def _send_input(self) -> None:
         data = self.op.data
         offset = 0
@@ -519,6 +551,8 @@ class _Session:
         )
         while self.result is None:
             await anyio.lowlevel.checkpoint()
+            # Input never extends the host deadline (5.6).
+            self._check_deadline()
             if offset == len(data):
                 self.end_sent = True
                 await self._send_control(p.END)
@@ -526,6 +560,7 @@ class _Session:
             await self._wait_until(lambda: self.credit > 0 or self._done(), self.deadline, "CREDIT")
             if self._done():
                 return
+            self._check_deadline()
             n = min(self.credit, DATA_CHUNK, len(data) - offset)
             self.credit -= n
             await self._send_control(p.DATA, data[offset : offset + n])
@@ -564,7 +599,17 @@ class _Session:
                 event = self._changed
                 await event.wait()
             if self.integrity is None and self.eof:
-                self.exit_status = await self._proc.wait()
+                try:
+                    self.exit_status = await self._proc.wait()
+                except Exception as exc:
+                    # The RESULT stays definitive; only its acknowledgement
+                    # is lost (5.5).
+                    self.ack_lost = True
+                    log.warning(
+                        "launcher RESULT arrived but its exit status could not be read: %s: %s",
+                        type(exc).__name__,
+                        exc,
+                    )
         if scope.cancelled_caught:
             self.ack_lost = True
             log.warning(
@@ -580,6 +625,12 @@ class _Session:
                 return "RESULT has no op after a valid BIND"
         elif r.op != op.mode.op:
             return f"RESULT for {r.op} in a {op.mode.op} session"
+        if r.status in ("ok", "exited", "signaled", "timeout") and self.header != "attempted":
+            return f"{r.status} before the HEADER was sent"
+        if r.effects == "none" and self.started:
+            # STARTED means the operation began, so nothing can prove it had
+            # no effect, and output may already have been observed (5.4).
+            return "RESULT claims no effects after STARTED"
         if r.status in ("exited", "signaled") and not self.started:
             return f"{r.status} without STARTED"
         if r.status == "ok" and op.mode in (p.Mode.READ, p.Mode.WRITE) and not self.started:
@@ -648,6 +699,8 @@ class _Session:
                 "the launcher rejected the bound instance", "instance_mismatch", fence=True
             )
         if self.abort is not None:
+            if self.abort.kind == "instance_mismatch":
+                return _Verdict(self.abort.reason, "instance_mismatch", fence=True)
             retry = self.abort.transient and r.effects == "none"
             return _Verdict(
                 self.abort.reason, self.abort.kind, retry=retry, timeout=self.abort.timeout

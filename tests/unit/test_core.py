@@ -1221,3 +1221,211 @@ def test_budget_accounts_for_fragments_and_file_size() -> None:
     assert c.budget_ms(op) == 300_000
     op.file_bytes = 5 * 1024 * 1024 + 1
     assert c.budget_ms(op) == 306_000
+
+
+# --- replay, binding and teardown boundaries ------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["exec", "read"])
+async def test_no_effects_after_started_is_never_replayed(
+    tg: Spawner, fast: None, mode: str
+) -> None:
+    async def contradicted(side: Launcher) -> None:
+        await side.hello()
+        await side.bind()
+        await side.expect(p.HEADER)
+        if mode == "exec":
+            await side.start_io()
+            await side.read_input()
+            await side.send(p.OUT, b"observed output")
+        else:
+            await side.send(p.STARTED, struct.pack(">I", 1))
+            await side.send(p.FILE_DATA, b"observed data")
+        await side.result(doc(mode, "error", effects="none", error=err("internal")))
+
+    transport = FakeTransport(tg, contradicted, exec_script(b"second execution"))
+    c = make_core(transport)
+    call = c.exec(["x"]) if mode == "exec" else c.read_file("/f", text=False, user=None)
+    with pytest.raises(TransportError, match="no effects after STARTED") as info:
+        await call
+    assert info.value.kind == "protocol"
+    assert c.fenced is not None
+    assert len(transport.sides) == 1
+
+
+async def test_outcomes_need_the_header(tg: Spawner, fast: None) -> None:
+    probe = {
+        "uid": 0,
+        "gid": 0,
+        "groups": [0],
+        "no_new_privs": True,
+        "arch": "arm64",
+        "release": "6.8",
+    }
+
+    async def early(side: Launcher) -> None:
+        await side.hello()
+        await side.expect(p.BIND)
+        await side.result(doc("probe", "ok", effects="none", probe=probe))
+
+    transport = FakeTransport(tg, early)
+    c = make_core(transport, instance=None)
+    with pytest.raises(TransportError, match="ok before the HEADER") as info:
+        await c.probe("nonroot", first=True)
+    assert info.value.kind == "protocol"
+    assert c.fenced is not None
+    assert len(transport.sides) == 1
+
+
+def cancel_before_header() -> Script:
+    async def script(side: Launcher) -> None:
+        await side.hello()
+        await side.bind()
+        t, _ = await side.frame()
+        assert t == p.CANCEL  # never HEADER
+        await side.result(doc("exec", "cancelled", effects="none", cleanup=VERIFIED))
+
+    return script
+
+
+async def test_binding_check_mismatch_fences(tg: Spawner, fast: None) -> None:
+    async def replaced() -> None:
+        raise TransportError("owner chain changed", kind="instance_mismatch")
+
+    transport = FakeTransport(tg, cancel_before_header())
+    c = make_core(transport, before_header=replaced)
+    with pytest.raises(TransportError, match="owner chain changed") as info:
+        await c.exec(["x"])
+    assert info.value.kind == "instance_mismatch"
+    assert c.fenced_kind == "instance_mismatch"
+    assert c.fences[0][0] == "instance_mismatch"  # type: ignore[attr-defined]
+    assert len(transport.sides) == 1
+    with pytest.raises(TransportError) as again:
+        await c.exec(["x"])
+    assert again.value.kind == "instance_mismatch"
+    assert len(transport.sides) == 1
+
+
+@pytest.mark.parametrize(
+    ("failure", "timeout_retry", "sessions"),
+    [("hang", True, 3), ("hang", False, 1), ("retryable", False, 3), ("final", True, 1)],
+)
+async def test_binding_check_is_bounded_and_typed(
+    tg: Spawner,
+    fast: None,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    timeout_retry: bool,
+    sessions: int,
+) -> None:
+    monkeypatch.setattr(core_mod, "PHASE_S", 0.2)
+
+    async def check() -> None:
+        if failure == "hang":
+            await anyio.sleep_forever()
+        raise TransportError("API unavailable", kind="binding", retryable=failure == "retryable")
+
+    transport = FakeTransport(tg, cancel_before_header())
+    c = make_core(transport, before_header=check)
+    start = time.monotonic()
+    with pytest.raises(TransportError) as info:
+        await c.exec(["x"], timeout_retry=timeout_retry)
+    assert info.value.kind == "binding"
+    assert c.fenced is None
+    assert len(transport.sides) == sessions
+    assert time.monotonic() - start < 3
+
+
+async def test_status_failures_after_result_are_only_logged(
+    tg: Spawner, fast: None, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def reset(self: FakeProcess) -> int | None:
+        raise ConnectionResetError("exit-status RPC reset")
+
+    async def failing_abort(self: FakeProcess) -> None:
+        self.side.h2l_send.close()
+        self.side.l2h_recv.close()
+        raise OSError("teardown failed")
+
+    monkeypatch.setattr(FakeProcess, "wait", reset)
+    monkeypatch.setattr(FakeProcess, "abort", failing_abort)
+    transport = FakeTransport(tg, exec_script(b"delivered"))
+    c = make_core(transport)
+    r = await c.exec(["x"])
+    assert (r.success, r.stdout) == (True, "delivered")
+    assert c.fenced is None
+    assert "ConnectionResetError: exit-status RPC reset" in caplog.text
+    assert "teardown failed" in caplog.text
+
+
+async def test_input_stops_at_the_host_deadline(
+    tg: Spawner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(core_mod, "RESERVE_S", 0.2)
+    monkeypatch.setattr(core_mod, "FRAGMENT_S", 0.1)
+    got = bytearray()
+
+    async def script(side: Launcher) -> None:
+        await side.hello()
+        await side.bind()
+        await side.expect(p.HEADER)
+        await side.start_io()
+        while True:
+            t, payload = await side.frame()
+            if t == p.CANCEL:
+                break
+            if t == p.DATA:
+                got.extend(payload)
+                await side.send(p.CREDIT, struct.pack(">I", len(payload)))
+        await side.result(doc("exec", "cancelled", cleanup=VERIFIED))
+
+    async def slow(data: bytes) -> None:
+        if data[:1] == bytes([p.DATA]):
+            await anyio.sleep(0.05)
+
+    data = b"x" * (40 * core_mod.DATA_CHUNK)  # two seconds of slow writes
+    c = make_core(FakeTransport(tg, script, on_send=slow))
+    start = time.monotonic()
+    with pytest.raises(TransportError) as info:
+        await c.exec(["cat"], input=data, timeout=0.1)
+    # FRAGMENT_S + timeout + RESERVE_S is 0.4 s; one write may finish after it.
+    assert time.monotonic() - start < 1.0
+    assert info.value.kind == "no_response"
+    assert 0 < len(got) < len(data)
+    assert c.fenced is None
+
+
+async def test_cancellation_during_a_stalled_write_fences(
+    tg: Spawner, fast: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(core_mod, "FRAGMENT_S", 0.1)
+    stalled = anyio.Event()
+    writes: list[bytes] = []
+    real_send = FakeProcess.send
+
+    async def partial(self: FakeProcess, data: bytes) -> None:
+        writes.append(data)
+        if data[:1] == bytes([p.DATA]):
+            # Part of the frame reaches the launcher, then the stream stalls.
+            await self.side.h2l_send.send(data[:6])
+            stalled.set()
+            await anyio.sleep_forever()
+        await real_send(self, data)
+
+    async def script(side: Launcher) -> None:
+        await side.hello()
+        await side.bind()
+        await side.expect(p.HEADER)
+        await side.start_io()
+        await anyio.sleep_forever()
+
+    monkeypatch.setattr(FakeProcess, "send", partial)
+    transport = FakeTransport(tg, script)
+    c = make_core(transport)
+    async with anyio.create_task_group() as group:
+        group.start_soon(lambda: c.exec(["cat"], input=b"sample input"))
+        await stalled.wait()
+        group.cancel_scope.cancel()
+    assert writes[-1][:1] == bytes([p.DATA])  # nothing follows a partial frame
+    assert c.fenced is not None
+    assert c.fences[0][0] == "session_lost"  # type: ignore[attr-defined]
