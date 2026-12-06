@@ -4,6 +4,7 @@
 //
 //	launcher serve                      one operation over stdin/stdout (TPL/1)
 //	launcher boot -- [program args...]  container init: nonce, program, reaping
+//	launcher sandboxd-token --seed F --out F  publish the Pod's sandboxd token digest
 //	launcher install /dest              copy this binary into the launcher mount
 //	launcher install-scorer rel/path    write a trusted scorer fixture (root)
 //	launcher version
@@ -16,6 +17,7 @@ import (
 
 	"github.com/JMBugarin/trialpool/launcher/internal/boot"
 	"github.com/JMBugarin/trialpool/launcher/internal/install"
+	"github.com/JMBugarin/trialpool/launcher/internal/sandboxd"
 	"github.com/JMBugarin/trialpool/launcher/internal/serve"
 	"github.com/JMBugarin/trialpool/launcher/internal/stage1"
 	"github.com/JMBugarin/trialpool/launcher/internal/stagewire"
@@ -32,7 +34,7 @@ func init() {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: launcher serve | boot -- program... | install DEST | install-scorer PATH | version")
+		fmt.Fprintln(os.Stderr, "usage: launcher serve | boot -- program... | install DEST | install-scorer PATH | sandboxd-token --seed F --out F | version")
 		os.Exit(2)
 	}
 	switch os.Args[1] {
@@ -44,6 +46,8 @@ func main() {
 		os.Exit(boot.Main(os.Args[2:]))
 	case "install":
 		os.Exit(install.Launcher(os.Args[2:]))
+	case "sandboxd-token":
+		os.Exit(sandboxd.Main(os.Args[2:]))
 	case "install-scorer":
 		os.Exit(install.Scorer(os.Args[2:]))
 	case "version":

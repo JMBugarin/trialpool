@@ -1096,9 +1096,14 @@ Every RPC has `x-sandbox-id`, `x-sandbox-namespace`, `x-sandbox-port`
 authentication, when enabled, uses `authorization: Bearer ...`;
 the router strips it before forwarding. Sign scoped v2 tokens using
 Python's `cryptography.hazmat.primitives.asymmetric.ed25519.Ed25519PrivateKey`
-and use the pinned router `authz.MintScopedTokenV2` at
-`6e91e34a435c` as the fixture oracle, with `cryptography==51.0.1` as the
-first router compatibility fixture pin. The signer takes a 32-byte raw
+(`cryptography==51.0.1` is the first router compatibility fixture pin).
+`dev/check-router-tokens.sh` is the fixture oracle, built against the
+pinned router at `6e91e34a435c`: its `ScopedTokenAuthorizer` must accept
+each driver-minted vector token for exactly its target, in the token's
+last valid second too, and refuse it at expiry, under another key ID and
+for any other Sandbox name, UID, namespace, port, path or method; and
+each payload must equal, byte for byte apart from `exp`, what
+`authz.MintScopedTokenV2` writes for the same target. The signer takes a 32-byte raw
 Ed25519 seed from `signing_key_env` (unpadded base64url) and a configured
 `kid`. For each RPC path mint claims `ns`, `name`, `uid` (verified
 Sandbox UID), `port`, `method="POST"`, `path` (the full
@@ -2025,6 +2030,17 @@ Implemented so far:
   another phase, fails too. The xfails are strict. Both CI jobs install the pin set in `constraints/tested.txt`,
   Inspect included, and build the launcher with the Go image pinned by
   digest; the unit jobs keep the declared ranges.
+- `tests/unit/test_router_auth.py` covers the router transport's
+  credentials (10.1, 10.2): the sandboxd token and digest on
+  `tests/vectors/sandboxd_token.json` (computed with the openssl CLI and
+  shared with `launcher/internal/sandboxd`), the seed vectors (one
+  trailing newline accepted; CR, inner line breaks, padding, the standard
+  alphabet, non-canonical final characters and wrong lengths refused),
+  exact reproduction of `tests/vectors/router_scoped_token.json`, the
+  payload layout and an Ed25519 verification with the public key,
+  argument and key ID checks, and keys read from the environment without
+  echoing them. `dev/check-router-tokens.sh` (CI's launcher build job)
+  checks the same scoped-token vectors against the pinned router.
 - `dev/launcher-itest.sh` runs the Go unit and Linux integration suites as
   root in a throwaway container, under runc, runsc and the race detector.
   It mounts the repository read-only for the shared vectors. The
@@ -2043,7 +2059,14 @@ Implemented so far:
   started) show that READY is never sent. The writer hold's CANCEL case
   uses a 20 s budget, since nothing holds the session there. Go unit
   tests cover the writer's start-by rule, withdrawal, commitment once
-  started and the drop at RESULT.
+  started and the drop at RESULT. For the router transport,
+  `sandboxd-token` must publish only the digest (mode 0444, created
+  exclusively, never over a link) for the Pod UID file and container
+  name, and refuse a bad seed or a second run; `boot --sandboxd-auth
+  FILE --sandboxd-state DIR -- sandboxd ...` must append
+  `--auth-token-sha256=<digest>` once per Pod and refuse a second start
+  through its sentinel, and refuses a partial or malformed setup with
+  exit 2.
   gVisor comes from its release apt channel, and CI logs
   `runsc --version`.
 

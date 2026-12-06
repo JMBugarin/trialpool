@@ -1,0 +1,34 @@
+{
+  "router": "sigs.k8s.io/agent-sandbox v1.0.13 (6e91e34a435c)",
+  "seed": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "key_id": "trialpool-test-1",
+  "public_key": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+  "now": 1800000000,
+  "ttl_s": 60,
+  "cases": [
+    {
+      "namespace": "default",
+      "name": "tp-pool-abc12",
+      "uid": "6f1c9a2e-0b7d-4c55-9e3a-1d2f3a4b5c6d",
+      "port": 9090,
+      "path": "/process.v1.ProcessService/Start",
+      "token": "v2.trialpool-test-1.eyJucyI6ImRlZmF1bHQiLCJuYW1lIjoidHAtcG9vbC1hYmMxMiIsInVpZCI6IjZmMWM5YTJlLTBiN2QtNGM1NS05ZTNhLTFkMmYzYTRiNWM2ZCIsInBvcnQiOjkwOTAsIm1ldGhvZCI6IlBPU1QiLCJwYXRoIjoiL3Byb2Nlc3MudjEuUHJvY2Vzc1NlcnZpY2UvU3RhcnQiLCJleHAiOjE4MDAwMDAwNjB9.UzJ1vVjsI1tMjxFctiDv65CPv0kLzcA0EfyH0gN4hAaqNQyTahwYSaiYzojJIWuv0N1P4pZegKi-P7c8p7_HBQ"
+    },
+    {
+      "namespace": "default",
+      "name": "tp-pool-abc12",
+      "uid": "6f1c9a2e-0b7d-4c55-9e3a-1d2f3a4b5c6d",
+      "port": 9090,
+      "path": "/process.v1.ProcessService/WriteStdin",
+      "token": "v2.trialpool-test-1.eyJucyI6ImRlZmF1bHQiLCJuYW1lIjoidHAtcG9vbC1hYmMxMiIsInVpZCI6IjZmMWM5YTJlLTBiN2QtNGM1NS05ZTNhLTFkMmYzYTRiNWM2ZCIsInBvcnQiOjkwOTAsIm1ldGhvZCI6IlBPU1QiLCJwYXRoIjoiL3Byb2Nlc3MudjEuUHJvY2Vzc1NlcnZpY2UvV3JpdGVTdGRpbiIsImV4cCI6MTgwMDAwMDA2MH0.Trrq3wbnmHe8OyrK_3h7nLJ2b_N2W2PW0HFakZdgryDZ7zKtjx8T1vuNKYftqxwvsk1g-fLXk_2IrHP6-9BcBg"
+    },
+    {
+      "namespace": "evals-ns",
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "uid": "00000000-0000-0000-0000-000000000001",
+      "port": 18081,
+      "path": "/process.v1.ProcessService/Start",
+      "token": "v2.trialpool-test-1.eyJucyI6ImV2YWxzLW5zIiwibmFtZSI6ImFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsInVpZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAwLTAwMDAwMDAwMDAwMSIsInBvcnQiOjE4MDgxLCJtZXRob2QiOiJQT1NUIiwicGF0aCI6Ii9wcm9jZXNzLnYxLlByb2Nlc3NTZXJ2aWNlL1N0YXJ0IiwiZXhwIjoxODAwMDAwMDYwfQ.Z7ah-2aOcqlTvju3-7bmFgeyi-NEp7v2EvynlvxByfxTlGwmsqx0xTpZvkVkckFNNdlCiLOnBrhc5KxpLTv8AQ"
+    }
+  ]
+}

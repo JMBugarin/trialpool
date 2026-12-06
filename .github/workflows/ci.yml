@@ -92,6 +92,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Format check and static builds
         run: dev/launcher-build.sh
+      - name: Scoped router tokens against the pinned router
+        run: dev/check-router-tokens.sh
 
   contract:
     # Inspect's unchanged sandbox self-check, the shell-free subset and the
