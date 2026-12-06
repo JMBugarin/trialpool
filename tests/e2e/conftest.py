@@ -26,14 +26,26 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
 
 
 # Only upstream's root-read case may skip.
+_ROOT_READ = Allowed("setup", "root can read files without read bits")
 pytest_runtest_makereport, pytest_make_collect_report = guard(
     "TRIALPOOL_E2E",
     {
-        "tests/e2e/test_self_check_podexec.py::test_read_file_not_allowed[debian-root]": Allowed(
-            "setup", "root can read files without read bits"
-        )
+        "tests/e2e/test_self_check_podexec.py::test_read_file_not_allowed[debian-root]": _ROOT_READ,
+        "tests/e2e/test_provider_podexec.py::test_read_file_not_allowed[debian-root]": _ROOT_READ,
     },
 )
+
+
+@pytest.fixture(scope="module")
+def kubeconfig_env() -> Iterator[None]:
+    """The provider reads the current context of ``KUBECONFIG``, as Inspect runs it."""
+    previous = os.environ.get("KUBECONFIG")
+    os.environ["KUBECONFIG"] = kubeconfig()
+    yield
+    if previous is None:
+        os.environ.pop("KUBECONFIG", None)
+    else:
+        os.environ["KUBECONFIG"] = previous
 
 
 @pytest_asyncio.fixture(scope="module", loop_scope="module")
@@ -48,4 +60,11 @@ def _remove_leftover_sandboxes() -> Iterator[None]:
     yield
     if os.environ.get("TRIALPOOL_E2E") == "1":
         selector = "=".join(RUN_LABEL)
-        kubectl("delete", "sandbox", "-l", selector, "--wait=false", check=False)
+        kubectl(
+            "delete",
+            "sandbox,sandboxwarmpool,sandboxtemplate",
+            "-l",
+            selector,
+            "--wait=false",
+            check=False,
+        )

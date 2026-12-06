@@ -1964,8 +1964,19 @@ Implemented so far:
   are pinned. Sandboxes are created from pod templates wired by
   `trialpool/template.py`, with the launcher installed by its init
   container. Inspect's unchanged self-check runs over the pod-exec
-  transport in the contract suite's three configurations. Each run labels
-  its Sandboxes with its own run ID and deletes only those.
+  transport in the contract suite's three configurations, once on such
+  Sandboxes and once through the provider: each configuration gets a
+  `SandboxTemplate` and a `SandboxWarmPool`, `task_init` and
+  `sample_init` claim a warm member through the controller (asserting
+  `warm_hit`), and `sample_cleanup` and `task_cleanup` must leave no claim
+  or holder Lease. `test_lifecycle_kind.py` covers a pool miss in both
+  modes (rolled back with `cold_created`, or kept as a recorded cold
+  sandbox), holder loss on the real API (Lease deleted: fenced, retired,
+  pod gone), `trialpool gc` on an abandoned allocation (exit 2 while
+  live, then `--force`: fence, sweep, pod collected) and
+  `inspect sandbox cleanup trialpool ID` on a sample retained by
+  `task_cleanup(cleanup=False)`. Each run labels its Sandboxes, templates
+  and pools with its own run ID and deletes only those.
 - In the contract and e2e suites, any skip other than upstream's root-read
   case fails the run, including a module skipped at collection
   (`tests/strict_skips.py`). That case must skip in its setup phase with

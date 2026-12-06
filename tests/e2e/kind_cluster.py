@@ -2,8 +2,8 @@
 
 A ``Sandbox`` object is created directly from a pod template with the
 launcher wiring, and the session core reaches its task container through the
-pod-exec transport. Claims, warm pools and the provider build on the same
-pieces.
+pod-exec transport. :class:`KindPool` makes a ``SandboxTemplate`` and a warm
+pool of it for the lifecycle and the provider.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import anyio
 
 from tests.contract.docker_launcher import ContractSandbox
 from trialpool.core import CoreSettings, SandboxCore
+from trialpool.identity import LABEL_RUN, run_label
 from trialpool.kube import KubeAccess
 from trialpool.template import wire_pod_spec
 from trialpool.transport.podexec import PodExecTransport
@@ -131,6 +132,82 @@ class KindSandbox:
 
     def delete(self) -> None:
         kubectl("delete", "sandbox", self.name, "--wait=false", "--ignore-not-found", check=False)
+
+
+@dataclass
+class KindPool:
+    """A ``SandboxTemplate`` with the launcher wiring and a ``SandboxWarmPool`` of it.
+
+    Both objects share one name; the agent-sandbox controller keeps
+    ``replicas`` Ready members, which claims adopt (DESIGN.md, 11.2).
+    """
+
+    name: str
+
+    @classmethod
+    def create(cls, image: str, *, working_dir: str, replicas: int = 1) -> KindPool:
+        name = f"tp-e2e-{uuid.uuid4().hex[:10]}"
+        task: dict[str, Any] = {"name": CONTAINER, "image": image, "imagePullPolicy": "Never"}
+        spec = wire_pod_spec(
+            {"containers": [task], "terminationGracePeriodSeconds": 1},
+            container=CONTAINER,
+            installer_image=INSTALLER,
+            entrypoint=[],
+            working_dir=working_dir,
+        )
+        spec["initContainers"][0]["imagePullPolicy"] = "Never"
+        labels = {"trialpool-e2e": "1", RUN_LABEL[0]: RUN_LABEL[1]}
+        group = "extensions.agents.x-k8s.io/v1beta1"
+        items = [
+            {
+                "apiVersion": group,
+                "kind": "SandboxTemplate",
+                "metadata": {"name": name, "labels": labels},
+                "spec": {"podTemplate": {"spec": spec}},
+            },
+            {
+                "apiVersion": group,
+                "kind": "SandboxWarmPool",
+                "metadata": {"name": name, "labels": labels},
+                "spec": {"replicas": replicas, "sandboxTemplateRef": {"name": name}},
+            },
+        ]
+        listing = {"apiVersion": "v1", "kind": "List", "items": items}
+        kubectl("apply", "-f", "-", input=json.dumps(listing))
+        pool = cls(name)
+        pool.wait_ready(replicas)
+        return pool
+
+    def status(self) -> dict[str, Any]:
+        out = kubectl("get", "sandboxwarmpool", self.name, "-o", "json")
+        status: dict[str, Any] = json.loads(out).get("status") or {}
+        return status
+
+    def wait_ready(self, replicas: int, timeout: float = 180) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if (self.status().get("readyReplicas") or 0) >= replicas:
+                return
+            time.sleep(0.5)
+        raise TimeoutError(f"{self.name}: fewer than {replicas} Ready members after {timeout} s")
+
+    def delete(self) -> None:
+        kubectl(
+            "delete",
+            f"sandboxwarmpool/{self.name}",
+            f"sandboxtemplate/{self.name}",
+            "--wait=false",
+            "--ignore-not-found",
+            check=False,
+        )
+
+
+def managed(kind: str, run_id: str | None = None) -> list[dict[str, Any]]:
+    """Trialpool's claims or holder Leases in the namespace, optionally for one run."""
+    selector = LABEL_RUN if run_id is None else f"{LABEL_RUN}={run_label(run_id)}"
+    out = kubectl("get", kind, "-l", selector, "-o", "json")
+    items: list[dict[str, Any]] = json.loads(out)["items"]
+    return items
 
 
 async def open_sandbox(
