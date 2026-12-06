@@ -125,3 +125,41 @@ jobs:
         run: |
           export TRIALPOOL_LAUNCHER_BINARY="$RUNNER_TEMP/launcher/launcher-linux-$(dpkg --print-architecture)"
           uv run --no-sync pytest tests/contract -rxs
+
+  kind-e2e:
+    # Inspect's unchanged self-check, the shell-free subset and the core's
+    # contract cases over the pod-exec transport, on a kind cluster with the
+    # pinned agent-sandbox controller.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    env:
+      TRIALPOOL_E2E_KUBECONFIG: ${{ github.workspace }}/../kind-e2e.kubeconfig
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Install kind and kubectl
+        uses: ./.github/actions/install-kind
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          uv venv
+          uv pip install -e ".[test]"
+      - name: Create the cluster
+        run: dev/kind-up.sh
+      - name: End-to-end tests
+        env:
+          TRIALPOOL_E2E: "1"
+        run: uv run --no-sync pytest tests/e2e -rxs
+      - name: Cluster state
+        if: failure()
+        run: |
+          kubectl --kubeconfig "$TRIALPOOL_E2E_KUBECONFIG" get sandboxes,pods -A -o wide || true
+          kubectl --kubeconfig "$TRIALPOOL_E2E_KUBECONFIG" describe pods -n default || true
+          kubectl --kubeconfig "$TRIALPOOL_E2E_KUBECONFIG" -n agent-sandbox-system \
+            logs deploy/agent-sandbox-controller --tail=200 || true
