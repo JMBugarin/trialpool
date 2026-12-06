@@ -11,7 +11,7 @@ from collections.abc import AsyncIterator, Iterator
 import pytest
 import pytest_asyncio
 
-from tests.e2e.kind_cluster import kubeconfig, kubectl
+from tests.e2e.kind_cluster import RUN_LABEL, kubeconfig, kubectl
 from trialpool.kube import KubeAccess
 
 
@@ -35,4 +35,5 @@ async def kube() -> AsyncIterator[KubeAccess]:
 def _remove_leftover_sandboxes() -> Iterator[None]:
     yield
     if os.environ.get("TRIALPOOL_E2E") == "1":
-        kubectl("delete", "sandbox", "-l", "trialpool-e2e=1", "--wait=false", check=False)
+        selector = "=".join(RUN_LABEL)
+        kubectl("delete", "sandbox", "-l", selector, "--wait=false", check=False)

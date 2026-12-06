@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.contract.docker_launcher import build_launcher, docker
+from tests.contract.docker_launcher import RUN_LABEL, build_launcher, docker
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
@@ -34,6 +34,7 @@ def launcher_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def _remove_leftover_containers() -> Iterator[None]:
     yield
     if os.environ.get("TRIALPOOL_CONTRACT") == "1":
-        ids = docker("ps", "-aq", "--filter", "label=trialpool-contract=1", check=False).split()
+        # Only this run's containers: runc and runsc suites may run at once.
+        ids = docker("ps", "-aq", "--filter", f"label={RUN_LABEL}", check=False).split()
         if ids:
             docker("rm", "-f", *ids, check=False)

@@ -34,6 +34,9 @@ PAUSE = (
     "@sha256:ee6521f290b2168b6e0935a181d4cff9be1ac3f505666ef0e3c98fae8199917a"
 )
 CONTAINER = "task"
+#: Sandboxes made by this pytest process; cleanup selects only these, so
+#: concurrent runs against one cluster leave each other alone.
+RUN_LABEL = ("trialpool-e2e-run", uuid.uuid4().hex)
 
 
 def kubeconfig() -> str:
@@ -95,7 +98,10 @@ class KindSandbox:
         sandbox = {
             "apiVersion": "agents.x-k8s.io/v1beta1",
             "kind": "Sandbox",
-            "metadata": {"name": name, "labels": {"trialpool-e2e": "1"}},
+            "metadata": {
+                "name": name,
+                "labels": {"trialpool-e2e": "1", RUN_LABEL[0]: RUN_LABEL[1]},
+            },
             "spec": {"podTemplate": {"spec": spec}},
         }
         kubectl("apply", "-f", "-", input=json.dumps(sandbox))
