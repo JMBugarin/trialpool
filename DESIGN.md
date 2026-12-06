@@ -335,7 +335,11 @@ sets the deployment settings in the task container's environment:
 `TRIALPOOL_CONTAINER_NAME` (a DNS label, required by `serve`),
 `TRIALPOOL_POD_UID_FILE` (default `/.trialpool-meta/uid`),
 `TRIALPOOL_INSTANCE_DIR` (default `/.trialpool-instance`) and
-`TRIALPOOL_EXTRA_GIDS` (section 6). Settings paths must be absolute. `boot`
+`TRIALPOOL_EXTRA_GIDS` (section 6). Settings paths must be clean absolute
+paths below `/`, with no `.` or `..` component and no repeated or trailing
+slash. Before creating the record, `boot` resolves symbolic links in the
+ancestors, because mkdir follows them, and refuses the resolved path when
+it or an ancestor other than `/` is a mount point. `boot`
 with no program stays resident as a minimal init that reaps orphans and
 exits 0 on TERM or INT; below another init it marks itself a child
 subreaper. Kubernetes creates a new container, with a fresh writable
@@ -358,9 +362,11 @@ daemon inherits it and passes it through with an empty `env_vars`.
 
 Frame encoding is `type:u8 | length:u32 | payload[length]`. All binary
 integers in TPL/1 are unsigned big-endian. Transport messages can split or
-combine any number of frame bytes. The receiver validates a frame's length
-before allocation. Maximum payload is 1 MiB except HEADER (8 MiB), RESULT
-(64 KiB) and the smaller fixed bounds below.
+combine any number of frame bytes. The receiver validates a frame's type
+and length as soon as its five head bytes arrive, before buffering any of
+its payload, however the bytes are split. After a framing error it keeps
+nothing and rejects the rest of the stream. Maximum payload is 1 MiB
+except HEADER (8 MiB), RESULT (64 KiB) and the smaller fixed bounds below.
 
 | Direction | Type | Name | Payload |
 | --- | --- | --- | --- |
@@ -426,7 +432,8 @@ missing, duplicate and unknown keys, bad types and inconsistent values.
 Only keys the table allows to be null may be null: `op`, `exit_code`,
 `signal`, `error`, `cleanup` and `probe`, and inside their objects
 `errno`, `syscall` and `survivors`. Integers are JSON integers within the
-signed 64-bit range; floats, NaN and infinities are rejected.
+signed 64-bit range, never written `-0`; floats, NaN and infinities are
+rejected.
 
 | Key | Value |
 | --- | --- |
@@ -438,7 +445,7 @@ signed 64-bit range; floats, NaN and infinities are rejected.
 | `effects` | `none` for a proven no-effect outcome, otherwise `possible`. A probe always uses `none` |
 | `error` | Null except for `error`; then exactly `kind`, `errno`, `syscall`. Kind is one of the tokens below; errno is a positive Linux errno or null; syscall is the nonempty ASCII name of the failed syscall or null |
 | `cleanup` | Null if containment was not attempted. Otherwise exactly `verified` (boolean) and `survivors` (nonnegative integer, or null when unknown). A verified result requires zero survivors. Required for `timeout` and `cancelled`, including a pre-header cancellation (verified, zero) |
-| `probe` | Null except for a successful probe. Exactly `uid`, `gid` (effective u32), `groups` (sorted unique u32 array), `no_new_privs` (boolean), `arch` (`amd64` or `arm64`) and `release` (kernel release, diagnostic only, UTF-8 with replacement) |
+| `probe` | Null except for a successful probe. Exactly `uid`, `gid` (effective u32), `groups` (sorted unique u32 array of non-null integers that includes `gid`, the effective group set), `no_new_privs` (boolean), `arch` (`amd64` or `arm64`) and `release` (kernel release, diagnostic only, UTF-8 with replacement) |
 
 Known kinds are `badheader`, `protocol`, `instance_mismatch`,
 `usernotsupported`, `cwd`, `notfound`, `noexec`, `exec`, `file`,
@@ -450,6 +457,11 @@ read/write file deadline. Other operation budget overruns give
 `error/deadline` with the containment outcome. User error, instance mismatch
 and malformed BIND/HEADER are `effects=none`; after a valid complete
 HEADER, effects remain possible unless the launcher can prove otherwise.
+After STARTED nothing can prove that, so `effects=none` after STARTED is
+an inconsistent RESULT. So is `ok`, `exited`, `signaled` or `timeout`
+before the host attempted the final HEADER fragment. The host treats
+either as a protocol failure: it fences (7.6) and never replays, whatever
+output it has already observed.
 
 ### 5.5 State machine and credit
 
@@ -485,7 +497,8 @@ HEADER, effects remain possible unless the launcher can prove otherwise.
    in flight can be discarded during termination. Close stdout and exit launcher
    status 0 once RESULT is flushed. The host drains transport status for at
    most 2 s. A complete valid RESULT is definitive even if the trailing
-   transport acknowledgement is lost. Log the anomaly; contradictory
+   transport acknowledgement is lost, including when reading the exit
+   status fails. Log the anomaly; contradictory
    bytes or a nonzero launcher status are protocol/integrity failures and
    never replayable.
 
@@ -537,7 +550,9 @@ rather than attempting to splice or replay a frame.
   plus a 5-byte frame head, and DATA payloads are at most 256 KiB, so the
   allowance needs 128 KiB/s of throughput. The host waits through the
   operation deadline (the command timeout when exec has one, otherwise
-  BUDGET_MS) plus the 20 s termination reserve. On external
+  BUDGET_MS) plus the 20 s termination reserve. Sending input never
+  extends that wait: at the deadline the host stops sending DATA and
+  cancels. On external
   cancellation or a host deadline, reserve up to 2 s for an in-flight
   fragment, 2 s for CANCEL, 5 s for TERM, 5 s for kill/verification and
   2 s for final acknowledgement, with 4 s scheduling margin. A failed
@@ -728,6 +743,10 @@ CANCEL, pre-result stdin EOF or a caught cancellation signal runs 7.4.
 Inside a shielded host scope, request cancellation and wait for the
 terminal result within section 5.6's reserve before closing the transport.
 After verified cancelling cleanup propagate the caller's cancellation.
+Wherever the caller's cancellation lands, including during a stalled write
+after which no CANCEL can follow a partial frame, the host assesses the
+session before propagating it, so a possibly dispatched operation without
+a definitive RESULT fences under 7.6.
 On pod-exec websocket loss, stdin EOF may reach the launcher, but the host
 cannot assume it did. On router stream teardown sandboxd sends SIGKILL to
 the launcher's group, walks /proc descendants and attempts to kill the
@@ -796,6 +815,12 @@ opens the caller's path.
   without blocking the frame reader. The file budget supervises opening,
   writing, closing and stalled input. On interruption the file can be
   absent, partially written or fully written; never automatically retry it.
+- **Lost worker.** A file worker that ends without its final record, for
+  example when it is killed, gives `error/internal` with possible effects
+  and containment as soon as its exit is seen. `timeout` only ever means
+  the file budget expired. An unexplained worker exit before STARTED also
+  reports possible effects, because the open may already have acted on a
+  FIFO or device.
 
 | Launcher result | Inspect exception |
 | --- | --- |
@@ -1179,7 +1204,11 @@ Every operation, including a reconnect, verifies the stored owner chain
 and lease against the API immediately before opening the transport,
 confirms HELLO before BIND, then revalidates the API binding and holder
 after READY before sending HEADER. These checks use current objects, no
-cached name lookup. The open pod-exec session keeps its container
+cached name lookup. The post-READY check has the 30 s phase limit. Its
+timeout is a transient pre-dispatch failure (section 13); a reported
+instance mismatch fences; any other failure ends the operation before
+HEADER with the check's kind (`binding` by default), retried only when
+the check marks it retryable. The open pod-exec session keeps its container
 endpoint. Router follow-ups are protected against different Pod UIDs
 and daemon restarts by 10.1. Rebinding to a new instance is forbidden
 for an existing claim environment. A successful bootstrap nonce change
@@ -1620,8 +1649,11 @@ Implemented so far:
 - `tests/unit/test_core.py` drives the session core against a scripted
   launcher, covering the failure paths a correct launcher never takes:
   frame order and credit violations, bytes after RESULT, nonzero launcher
-  status, write failures on each HEADER fragment, lost acknowledgements,
-  retries, partial-HEADER cancellation and fencing.
+  status, write failures on each HEADER fragment, lost acknowledgements and
+  failed status reads, retries, contradictory RESULTs that must never be
+  replayed, partial-HEADER cancellation, cancellation during a stalled
+  write, input past the host deadline, bounded and typed binding checks,
+  and fencing.
 - `tests/contract` (`TRIALPOOL_CONTRACT=1`) runs Inspect's unchanged
   self-check against the real launcher through
   `docker exec -i CONTAINER /.trialpool/launcher serve`. Containers start
