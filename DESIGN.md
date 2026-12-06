@@ -486,21 +486,26 @@ output it has already observed.
    Terminal EOF at the host sends CANCEL; terminal control characters are
    ordinary DATA. OUT, ERR, DATA and CREDIT frames are illegal before STARTED.
 4. CANCEL can be sent instead of the next host frame once HELLO arrives;
-   after CANCEL no further host frames are legal. EOF before RESULT at a
-   frame boundary is host loss and initiates cancellation. EOF mid-frame
+   after CANCEL no further host frames are legal. A timeout waiting for
+   HELLO closes the session and returns the pre-dispatch `no_response`
+   failure. EOF before RESULT at a frame boundary is host loss and
+   initiates cancellation. EOF mid-frame
    is malformed during BIND/HEADER and a protocol fault after HEADER.
    Wrong frame order, type, length, fields or trailing data in BIND/HEADER
    gives a single `error/badheader` with `effects=none` if writable. Stop
    parsing the request. Violations after the validated HEADER trigger
-   containment and `error/protocol`, with possible effects. Stop sending
-   when RESULT arrives; it is the last launcher frame. Host input already
-   in flight can be discarded during termination. Close stdout and exit launcher
-   status 0 once RESULT is flushed. The host drains transport status for at
-   most 2 s. A complete valid RESULT is definitive even if the trailing
-   transport acknowledgement is lost, including when reading the exit
-   status fails. Log the anomaly; contradictory
-   bytes or a nonzero launcher status are protocol/integrity failures and
-   never replayable.
+   containment and `error/protocol`, with possible effects. When the
+   host detects a protocol violation, it stops operational writes and
+   follows 7.6. RESULT is the last launcher frame. The host stops sending
+   when RESULT arrives. The launcher can discard input already in flight
+   during termination. It closes stdout and exits with status 0 once
+   RESULT is flushed. The host allows at most 2 s to drain stdout and
+   check the exit status. A complete, consistent operation RESULT stays
+   definitive when a concurrent input write fails or the transport loses
+   its acknowledgement. Log a lost acknowledgement if the drain times
+   out, the stdout read fails, or the exit status is unavailable.
+   Contradictory bytes or a nonzero launcher status are integrity
+   failures and prevent replay.
 
 For exec, write and connect, the launcher sends initial CREDIT of
 4,194,304 bytes immediately after STARTED. The host subtracts each DATA
@@ -546,13 +551,16 @@ rather than attempting to splice or replay a frame.
   without a timeout may live until the hard budget. Silence by itself
   during execution is no proof of failure.
 - For each transport fragment the host allows at most 2 s for its write
-  (including a WriteStdin RPC response). A fragment is at most 256 KiB
-  plus a 5-byte frame head, and DATA payloads are at most 256 KiB, so the
-  allowance needs 128 KiB/s of throughput. The host waits through the
-  operation deadline (the command timeout when exec has one, otherwise
-  BUDGET_MS) plus the 20 s termination reserve. Sending input never
-  extends that wait: at the deadline the host stops sending DATA and
-  cancels. On external
+  (including a WriteStdin RPC response). Every write is bounded by the
+  smaller of `Transport.max_fragment` and 256 KiB plus the 5-byte frame
+  head. A transport limit below 4 KiB plus 5 bytes is a configuration
+  error because BIND must fit in one write at its maximum size.
+  HEADER can span fragments. DATA payloads are at most 256 KiB or
+  `Transport.max_fragment - 5` bytes, whichever is smaller. The
+  maximum-size write needs about 128 KiB/s of throughput. The host waits
+  through the operation deadline (the command timeout when exec has one,
+  otherwise BUDGET_MS) plus the 20 s termination reserve. At the
+  deadline the host stops sending DATA and END and cancels. On external
   cancellation or a host deadline, reserve up to 2 s for an in-flight
   fragment, 2 s for CANCEL, 5 s for TERM, 5 s for kill/verification and
   2 s for final acknowledgement, with 4 s scheduling margin. A failed
@@ -769,10 +777,13 @@ fenced, record pending retirement for GC where the API is reachable, and
 let the controller's hard lifecycle expiry bound the remaining exposure.
 A definitive no-effect response only fences the environment if it also
 reports binding, integrity or infrastructure failure. Any launcher
-protocol violation or integrity failure (an inconsistent RESULT, bytes
-after RESULT, a nonzero launcher status) and an instance mismatch fence as
-well, even before dispatch: a launcher that breaks TPL/1 or answers for
-another incarnation is not trusted with later operations.
+protocol violation, integrity failure (an inconsistent RESULT, bytes
+after RESULT, a nonzero launcher status), or instance mismatch fences the
+environment even before dispatch. The host checks for reader faults
+before advancing a protocol phase and after each writer checkpoint. On a
+protocol violation after possible dispatch, the host attempts bounded
+CANCEL and drains through RESULT if framing still permits it, then
+fences the environment.
 
 ### 7.7 Output limits and decoding
 
@@ -1360,6 +1371,7 @@ attempt/claims; it never resumes the old command. Respect
 | Invalid configured user or launcher setup | `SandboxUserUnsupportedError` or probe-phase infrastructure/configuration error as appropriate, roll back |
 | Definite pre-dispatch transient failure, or proof that no full valid HEADER could reach the launcher | Retry up to twice, after 0.5 s and 1 s, using a fresh, verified session within the original deadline. Applies to all modes. `timeout_retry=False` suppresses retries of connect and response timeouts |
 | Valid RESULT proving no effects | Follow its typed outcome. Retry a transient infrastructure error only if the binding remains valid and containment is verified where applicable |
+| Complete, consistent operation RESULT with concurrent input write failure or lost acknowledgement | Honor the RESULT after checking for contradictory bytes, a nonzero launcher status, and unverified cleanup |
 | Ordinary authorization denial | Terminal after the one pre-dispatch credential refresh where defined. No auth replay after possible effects |
 | Possibly dispatched request without definitive RESULT, including Unavailable, broken header acknowledgement or session loss | No replay or truncation rewrite. Retire under 7.6 and raise `TransportError` |
 | Valid exec timeout with verified cleanup | `SandboxTimeoutError(reason="command")` |
@@ -1649,11 +1661,12 @@ Implemented so far:
 - `tests/unit/test_core.py` drives the session core against a scripted
   launcher, covering the failure paths a correct launcher never takes:
   frame order and credit violations, bytes after RESULT, nonzero launcher
-  status, write failures on each HEADER fragment, lost acknowledgements and
-  failed status reads, retries, contradictory RESULTs that must never be
-  replayed, partial-HEADER cancellation, cancellation during a stalled
-  write, input past the host deadline, bounded and typed binding checks,
-  and fencing.
+  status, write failures on each HEADER fragment, valid RESULTs during
+  failed DATA writes, and lost acknowledgements on stdout or status
+  reads. It also checks fragment size limits, HELLO timeouts without
+  CANCEL, retries, contradictory RESULTs, partial-HEADER cancellation,
+  cancellation during a stalled write, input stopping on a protocol
+  violation or host deadline, bounded binding checks, and fencing.
 - `tests/contract` (`TRIALPOOL_CONTRACT=1`) runs Inspect's unchanged
   self-check against the real launcher through
   `docker exec -i CONTAINER /.trialpool/launcher serve`. Containers start
@@ -1763,6 +1776,13 @@ Fix flaky tests before treating them as gate evidence.
 
 | Gate | Open work |
 | --- | --- |
+| `TP-G3-warmpool` | Give a file syscall's `ETIMEDOUT` and file budget expiry distinct exception types (8). |
+| `TP-G3-warmpool` | Give each contract test run ownership of its container cleanup (17). |
+| `TP-G3-warmpool` | Make the Python and Go RESULT decoders agree on unpaired surrogates in `probe.release` (5.4). |
+| `TP-G3-warmpool` | Return `lifetime_exceeded` for command timeouts above the wire limit (5.6). |
+| `TP-G3-warmpool` | Preserve terminal typed authorization failures from `Transport.start()` (13). |
+| `TP-G3-warmpool` | Enforce the BIND phase deadline during identity lookup and stage-1 startup (5.6). |
+| `TP-G3-warmpool` | Check remaining lifetime before each transport start, including after slot waits and retry backoff (7.8, 13). |
 | `trialpool connect` | Host side of connect mode (PTY bytes, RESIZE, the CLI session) over both transports. The launcher side exists; the host core implements exec, read, write and probe. |
 | Telemetry/benchmark | Implement and verify the durable attempt journal and timing/denominator instrumentation (15), including driver crash and disabled sample log. |
 | Phase 2 benchmarks | Freeze `benchmarks/PROTOCOL.md` before cloud spend with per-arm timing, verified Kueue/gVisor/Spot placement, explicit baseline and speedup, intentional cold mode, CI and teardown controls, and time/cost denominators for misses and interrupted runs (16). |
