@@ -1020,11 +1020,6 @@
    "canonical": true
   },
   {
-   "name": "probe-ok-no-groups",
-   "json": "{\"v\":1,\"op\":\"probe\",\"status\":\"ok\",\"exit_code\":null,\"signal\":null,\"effects\":\"none\",\"error\":null,\"cleanup\":null,\"probe\":{\"uid\":0,\"gid\":0,\"groups\":[],\"no_new_privs\":false,\"arch\":\"amd64\",\"release\":\"6.8.0-generic\"}}",
-   "canonical": true
-  },
-  {
    "name": "probe-max-ids",
    "json": "{\"v\":1,\"op\":\"probe\",\"status\":\"ok\",\"exit_code\":null,\"signal\":null,\"effects\":\"none\",\"error\":null,\"cleanup\":null,\"probe\":{\"uid\":4294967295,\"gid\":4294967295,\"groups\":[0,4294967295],\"no_new_privs\":true,\"arch\":\"arm64\",\"release\":\"6.8.0-generic\"}}",
    "canonical": true
@@ -1087,11 +1082,6 @@
   {
    "name": "escaped-key",
    "json": "{\"\\u0076\":1,\"op\":\"exec\",\"status\":\"exited\",\"exit_code\":0,\"signal\":null,\"effects\":\"possible\",\"error\":null,\"cleanup\":null,\"probe\":null}",
-   "canonical": false
-  },
-  {
-   "name": "minus-zero",
-   "json": "{\"v\":1,\"op\":\"exec\",\"status\":\"exited\",\"exit_code\":-0,\"signal\":null,\"effects\":\"possible\",\"error\":null,\"cleanup\":null,\"probe\":null}",
    "canonical": false
   },
   {
@@ -1418,6 +1408,22 @@
    "json": "{\"v\":1,\"op\":\"probe\",\"status\":\"ok\",\"exit_code\":null,\"signal\":null,\"effects\":\"none\",\"error\":null,\"cleanup\":null,\"probe\":{\"uid\":1111,\"gid\":1111,\"groups\":{},\"no_new_privs\":true,\"arch\":\"arm64\",\"release\":\"6.8.0-generic\"}}"
   },
   {
+   "name": "probe-group-element-null",
+   "json": "{\"v\":1,\"op\":\"probe\",\"status\":\"ok\",\"exit_code\":null,\"signal\":null,\"effects\":\"none\",\"error\":null,\"cleanup\":null,\"probe\":{\"uid\":1111,\"gid\":1111,\"groups\":[null],\"no_new_privs\":true,\"arch\":\"arm64\",\"release\":\"6.8.0-generic\"}}"
+  },
+  {
+   "name": "probe-group-element-null-after",
+   "json": "{\"v\":1,\"op\":\"probe\",\"status\":\"ok\",\"exit_code\":null,\"signal\":null,\"effects\":\"none\",\"error\":null,\"cleanup\":null,\"probe\":{\"uid\":1111,\"gid\":1111,\"groups\":[27,null],\"no_new_privs\":true,\"arch\":\"arm64\",\"release\":\"6.8.0-generic\"}}"
+  },
+  {
+   "name": "probe-groups-empty",
+   "json": "{\"v\":1,\"op\":\"probe\",\"status\":\"ok\",\"exit_code\":null,\"signal\":null,\"effects\":\"none\",\"error\":null,\"cleanup\":null,\"probe\":{\"uid\":1111,\"gid\":1111,\"groups\":[],\"no_new_privs\":true,\"arch\":\"arm64\",\"release\":\"6.8.0-generic\"}}"
+  },
+  {
+   "name": "probe-groups-without-gid",
+   "json": "{\"v\":1,\"op\":\"probe\",\"status\":\"ok\",\"exit_code\":null,\"signal\":null,\"effects\":\"none\",\"error\":null,\"cleanup\":null,\"probe\":{\"uid\":1111,\"gid\":1111,\"groups\":[27,1112],\"no_new_privs\":true,\"arch\":\"arm64\",\"release\":\"6.8.0-generic\"}}"
+  },
+  {
    "name": "probe-uid-too-large",
    "json": "{\"v\":1,\"op\":\"probe\",\"status\":\"ok\",\"exit_code\":null,\"signal\":null,\"effects\":\"none\",\"error\":null,\"cleanup\":null,\"probe\":{\"uid\":4294967296,\"gid\":1111,\"groups\":[27,1111],\"no_new_privs\":true,\"arch\":\"arm64\",\"release\":\"6.8.0-generic\"}}"
   },
@@ -1508,6 +1514,22 @@
   {
    "name": "invalid-utf8-outside-string",
    "hex": "7b2276223a312c226f70223a2265786563222c22737461747573223a22657869746564222c22657869745f636f6465223a302c227369676e616c223a6e756c6c2c2265666665637473223a22706f737369626c65222c226572726f72223a6e756c6c2c22636c65616e7570223a7b227665726966696564223a747275652c227375727669766f7273223a307d2c2270726f6265223a6e756c6c7dff"
+  },
+  {
+   "name": "negative-zero-uid",
+   "json": "{\"v\":1,\"op\":\"probe\",\"status\":\"ok\",\"exit_code\":null,\"signal\":null,\"effects\":\"none\",\"error\":null,\"cleanup\":null,\"probe\":{\"uid\":-0,\"gid\":0,\"groups\":[0],\"no_new_privs\":true,\"arch\":\"arm64\",\"release\":\"6.8.0-generic\"}}"
+  },
+  {
+   "name": "negative-zero-group",
+   "json": "{\"v\":1,\"op\":\"probe\",\"status\":\"ok\",\"exit_code\":null,\"signal\":null,\"effects\":\"none\",\"error\":null,\"cleanup\":null,\"probe\":{\"uid\":0,\"gid\":0,\"groups\":[-0],\"no_new_privs\":true,\"arch\":\"arm64\",\"release\":\"6.8.0-generic\"}}"
+  },
+  {
+   "name": "negative-zero-exit-code",
+   "json": "{\"v\":1,\"op\":\"exec\",\"status\":\"exited\",\"exit_code\":-0,\"signal\":null,\"effects\":\"possible\",\"error\":null,\"cleanup\":null,\"probe\":null}"
+  },
+  {
+   "name": "negative-zero-survivors",
+   "json": "{\"v\":1,\"op\":\"exec\",\"status\":\"timeout\",\"exit_code\":null,\"signal\":null,\"effects\":\"possible\",\"error\":null,\"cleanup\":{\"verified\":false,\"survivors\":-0},\"probe\":null}"
   }
  ]
 }

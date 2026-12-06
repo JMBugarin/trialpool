@@ -134,6 +134,18 @@ def test_decoder_checks_length_before_buffering() -> None:
     assert dec.feed(struct.pack(">BI", p.OUT, p.MAX_DATA)) == []
     assert dec.pending == 5
     assert dec.feed(b"x" * p.MAX_DATA) == [p.Frame(p.OUT, b"x" * p.MAX_DATA)]
+    # One chunk holding a bad head and its payload buffers none of the payload,
+    # and the decoder stays failed.
+    dec = p.FrameDecoder()
+    good = struct.pack(">BI", p.OUT, 2) + b"ok"
+    with pytest.raises(p.ProtocolError, match="length"):
+        dec.feed(good + struct.pack(">BI", p.OUT, p.MAX_DATA + 1) + b"x" * (p.MAX_DATA + 1))
+    assert dec.pending == 0
+    for later in (good, b""):
+        with pytest.raises(p.ProtocolError, match="length"):
+            dec.feed(later)
+    with pytest.raises(p.ProtocolError, match="length"):
+        dec.finish()
 
 
 def test_hello() -> None:

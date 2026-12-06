@@ -168,38 +168,66 @@ class FrameDecoder:
     """Incremental decoder for launcher-to-host frames.
 
     A frame's type and length are checked as soon as its five header bytes
-    arrive, before any of its payload is buffered.
+    arrive, before any of its payload is buffered, however the bytes are
+    split. After an error the decoder holds nothing and rejects every later
+    call.
     """
 
     def __init__(self) -> None:
-        self._buf = bytearray()
+        self._head = bytearray()
+        self._type = 0
+        self._size: int | None = None
+        self._payload = bytearray()
+        self._error: str | None = None
 
     def feed(self, data: bytes) -> list[Frame]:
         """Add bytes and return every frame they complete."""
-        self._buf += data
+        if self._error is not None:
+            raise ProtocolError(self._error)
         frames: list[Frame] = []
-        while len(self._buf) >= FRAME_HEAD_LEN:
-            frame_type, size = _FRAME_HEAD.unpack_from(self._buf)
-            bounds = LAUNCHER_LIMITS.get(frame_type)
-            if bounds is None:
-                raise ProtocolError(f"unknown frame type 0x{frame_type:02x}")
-            if not bounds[0] <= size <= bounds[1]:
-                raise ProtocolError(f"frame 0x{frame_type:02x} has length {size}")
-            end = FRAME_HEAD_LEN + size
-            if len(self._buf) < end:
-                break
-            frames.append(Frame(frame_type, bytes(self._buf[FRAME_HEAD_LEN:end])))
-            del self._buf[:end]
+        view = memoryview(data)
+        try:
+            while view:
+                if self._size is None:
+                    take = FRAME_HEAD_LEN - len(self._head)
+                    self._head += view[:take]
+                    view = view[take:]
+                    if len(self._head) < FRAME_HEAD_LEN:
+                        break
+                    frame_type, size = _FRAME_HEAD.unpack(self._head)
+                    bounds = LAUNCHER_LIMITS.get(frame_type)
+                    if bounds is None:
+                        raise ProtocolError(f"unknown frame type 0x{frame_type:02x}")
+                    if not bounds[0] <= size <= bounds[1]:
+                        raise ProtocolError(f"frame 0x{frame_type:02x} has length {size}")
+                    self._type, self._size = frame_type, size
+                take = self._size - len(self._payload)
+                self._payload += view[:take]
+                view = view[take:]
+                if len(self._payload) < self._size:
+                    break
+                frames.append(Frame(self._type, bytes(self._payload)))
+                self._head.clear()
+                self._payload = bytearray()
+                self._size = None
+        except ProtocolError as exc:
+            self._error = str(exc)
+            self._head.clear()
+            self._payload = bytearray()
+            self._size = None
+            raise
         return frames
 
     @property
     def pending(self) -> int:
         """Bytes of an incomplete frame."""
-        return len(self._buf)
+        return len(self._head) + len(self._payload)
 
     def finish(self) -> None:
         """Check that the stream ended at a frame boundary."""
-        if self._buf:
+        if self._error is not None:
+            raise ProtocolError(self._error)
+        if self.pending:
             raise ProtocolError("stream ended inside a frame")
 
 
@@ -431,6 +459,13 @@ def _reject_constant(name: str) -> Any:
     raise ProtocolError(f"RESULT contains {name}")
 
 
+def _parse_int(text: str) -> int:
+    # Go's unsigned decoding rejects -0, so both sides reject it everywhere.
+    if text == "-0":
+        raise ProtocolError("RESULT contains -0")
+    return int(text)
+
+
 def _object(value: Any, keys: tuple[str, ...], what: str) -> dict[str, Any]:
     if not isinstance(value, dict) or sorted(value) != sorted(keys):
         raise ProtocolError(f"{what} must be an object with exactly the keys {', '.join(keys)}")
@@ -469,6 +504,7 @@ def decode_result(payload: bytes) -> Result:
             payload.decode("utf-8"),
             object_pairs_hook=_no_duplicates,
             parse_constant=_reject_constant,
+            parse_int=_parse_int,
         )
     except ProtocolError:
         raise
@@ -530,13 +566,17 @@ def decode_result(payload: bytes) -> Result:
         group_ids = tuple(_int(g, "probe group", 0, _U32_MAX) for g in groups)
         if list(group_ids) != sorted(set(group_ids)):
             raise ProtocolError("probe.groups must be sorted and unique")
+        gid = _int(p["gid"], "probe.gid", 0, _U32_MAX)
+        if gid not in group_ids:
+            # The effective group set always holds the effective GID (5.4).
+            raise ProtocolError("probe.groups must include probe.gid")
         if not isinstance(p["no_new_privs"], bool):
             raise ProtocolError("probe.no_new_privs must be a boolean")
         if not isinstance(p["release"], str):
             raise ProtocolError("probe.release must be a string")
         probe = Probe(
             uid=_int(p["uid"], "probe.uid", 0, _U32_MAX),
-            gid=_int(p["gid"], "probe.gid", 0, _U32_MAX),
+            gid=gid,
             groups=group_ids,
             no_new_privs=p["no_new_privs"],
             arch=_token(p["arch"], ("amd64", "arm64"), "probe.arch"),

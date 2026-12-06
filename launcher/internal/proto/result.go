@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -168,6 +169,10 @@ func (r *Result) Validate() error {
 		if p.Groups == nil || !slices.IsSorted(p.Groups) || len(slices.Compact(slices.Clone(p.Groups))) != len(p.Groups) {
 			return fmt.Errorf("probe groups not sorted and unique")
 		}
+		if !slices.Contains(p.Groups, p.GID) {
+			// The effective group set always holds the effective GID.
+			return fmt.Errorf("probe groups without gid %d", p.GID)
+		}
 		if p.Arch != "amd64" && p.Arch != "arm64" {
 			return fmt.Errorf("probe arch %q", p.Arch)
 		}
@@ -219,6 +224,9 @@ func DecodeResult(p []byte) (*Result, error) {
 		"op", "exit_code", "signal", "error", "cleanup", "probe"); err != nil {
 		return nil, err
 	}
+	if err := rejectNegativeZero(p); err != nil {
+		return nil, err
+	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(p, &raw); err != nil {
 		return nil, err
@@ -237,6 +245,18 @@ func DecodeResult(p []byte) (*Result, error) {
 		if err := checkKeys(pr, []string{"uid", "gid", "groups", "no_new_privs", "arch", "release"}); err != nil {
 			return nil, fmt.Errorf("probe: %w", err)
 		}
+		// encoding/json also decodes a null array element as zero.
+		var fields struct {
+			Groups []json.RawMessage `json:"groups"`
+		}
+		if err := json.Unmarshal(pr, &fields); err != nil {
+			return nil, fmt.Errorf("probe: %w", err)
+		}
+		for _, g := range fields.Groups {
+			if isNull(g) {
+				return nil, fmt.Errorf("probe: null group")
+			}
+		}
 	}
 	dec := json.NewDecoder(bytes.NewReader(p))
 	dec.DisallowUnknownFields()
@@ -248,6 +268,25 @@ func DecodeResult(p []byte) (*Result, error) {
 		return nil, err
 	}
 	return &r, nil
+}
+
+// rejectNegativeZero refuses the number -0 anywhere. Signed fields would
+// accept it and unsigned ones would not; neither encoder writes it.
+func rejectNegativeZero(p []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(p))
+	dec.UseNumber()
+	for {
+		t, err := dec.Token()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if n, ok := t.(json.Number); ok && n == "-0" {
+			return fmt.Errorf("RESULT contains -0")
+		}
+	}
 }
 
 func isNull(m json.RawMessage) bool { return m == nil || string(bytes.TrimSpace(m)) == "null" }
