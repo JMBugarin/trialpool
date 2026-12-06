@@ -41,6 +41,9 @@ PAUSE = (
     "registry.k8s.io/pause:3.10"
     "@sha256:ee6521f290b2168b6e0935a181d4cff9be1ac3f505666ef0e3c98fae8199917a"
 )
+#: This pytest process's containers carry this label as well, so its cleanup
+#: never removes containers that a concurrent run owns.
+RUN_LABEL = f"trialpool-contract-run={uuid.uuid4().hex}"
 # The same account setup as upstream's non-root Dockerfiles.
 DEBIAN_NONROOT_STEP = "RUN useradd --create-home --uid 1111 nonroot"
 ALPINE_NONROOT_STEP = "RUN adduser -u 1111 --disabled-password nonroot"
@@ -156,7 +159,8 @@ class LauncherContainer:
         """
         name = name or f"tpc-{uuid.uuid4().hex[:12]}"
         pod_uid = pod_uid or str(uuid.uuid4())
-        args = ["create", "--name", name, "--network", "none", "--label", "trialpool-contract=1"]
+        args = ["create", "--name", name, "--network", "none"]
+        args += ["--label", "trialpool-contract=1", "--label", RUN_LABEL]
         args += ["-e", f"TRIALPOOL_CONTAINER_NAME={CONTAINER_NAME}"]
         for key, value in (env or {}).items():
             args += ["-e", f"{key}={value}"]

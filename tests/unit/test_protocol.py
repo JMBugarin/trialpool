@@ -211,7 +211,12 @@ def as_doc(r: p.Result) -> dict[str, Any]:
 @pytest.mark.parametrize("v", VECTORS["result"], ids=ids("result"))
 def test_result_vectors(v: dict[str, Any]) -> None:
     payload = v["json"].encode("utf-8", "surrogatepass")
-    assert as_doc(p.decode_result(payload)) == json.loads(v["json"])
+    expected = json.loads(v["json"])
+    if "release" in v:
+        # The decoded value both decoders must give, e.g. U+FFFD for an
+        # unpaired surrogate (5.4).
+        expected["probe"]["release"] = v["release"]
+    assert as_doc(p.decode_result(payload)) == expected
 
 
 @pytest.mark.parametrize("v", VECTORS["result_reject"], ids=ids("result_reject"))

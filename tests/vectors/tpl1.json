@@ -1,5 +1,5 @@
 {
- "comment": "TPL/1 exact-byte vectors shared by the Go launcher and the Python host. A byte value is a hex string, or {repeat, count} for a long run of one byte. An expected encoding longer than 64 KiB is given as {sha256, len}. Valid HEADER fields are in tag order. See DESIGN.md section 5.",
+ "comment": "TPL/1 exact-byte vectors shared by the Go launcher and the Python host. A byte value is a hex string, or {repeat, count} for a long run of one byte. An expected encoding longer than 64 KiB is given as {sha256, len}. Valid HEADER fields are in tag order. A result vector's optional release is the decoded probe.release both decoders must produce. See DESIGN.md section 5.",
  "instance": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
  "bind": [
   {
@@ -1087,7 +1087,32 @@
   {
    "name": "release-lone-surrogate",
    "json": "{\"v\":1,\"op\":\"probe\",\"status\":\"ok\",\"exit_code\":null,\"signal\":null,\"effects\":\"none\",\"error\":null,\"cleanup\":null,\"probe\":{\"uid\":1111,\"gid\":1111,\"groups\":[27,1111],\"no_new_privs\":true,\"arch\":\"arm64\",\"release\":\"\\ud800\"}}",
-   "canonical": false
+   "canonical": false,
+   "release": "\ufffd"
+  },
+  {
+   "name": "release-surrogate-pair",
+   "json": "{\"v\":1,\"op\":\"probe\",\"status\":\"ok\",\"exit_code\":null,\"signal\":null,\"effects\":\"none\",\"error\":null,\"cleanup\":null,\"probe\":{\"uid\":1111,\"gid\":1111,\"groups\":[27,1111],\"no_new_privs\":true,\"arch\":\"arm64\",\"release\":\"\\ud83d\\ude00\"}}",
+   "canonical": false,
+   "release": "\ud83d\ude00"
+  },
+  {
+   "name": "release-reversed-surrogates",
+   "json": "{\"v\":1,\"op\":\"probe\",\"status\":\"ok\",\"exit_code\":null,\"signal\":null,\"effects\":\"none\",\"error\":null,\"cleanup\":null,\"probe\":{\"uid\":1111,\"gid\":1111,\"groups\":[27,1111],\"no_new_privs\":true,\"arch\":\"arm64\",\"release\":\"\\udc00\\ud800\"}}",
+   "canonical": false,
+   "release": "\ufffd\ufffd"
+  },
+  {
+   "name": "release-high-surrogate-then-escape",
+   "json": "{\"v\":1,\"op\":\"probe\",\"status\":\"ok\",\"exit_code\":null,\"signal\":null,\"effects\":\"none\",\"error\":null,\"cleanup\":null,\"probe\":{\"uid\":1111,\"gid\":1111,\"groups\":[27,1111],\"no_new_privs\":true,\"arch\":\"arm64\",\"release\":\"\\ud800\\u0041\"}}",
+   "canonical": false,
+   "release": "\ufffdA"
+  },
+  {
+   "name": "release-unpaired-around-text",
+   "json": "{\"v\":1,\"op\":\"probe\",\"status\":\"ok\",\"exit_code\":null,\"signal\":null,\"effects\":\"none\",\"error\":null,\"cleanup\":null,\"probe\":{\"uid\":1111,\"gid\":1111,\"groups\":[27,1111],\"no_new_privs\":true,\"arch\":\"arm64\",\"release\":\"a\\udfffb\\udbffc\"}}",
+   "canonical": false,
+   "release": "a\ufffdb\ufffdc"
   }
  ],
  "result_reject": [

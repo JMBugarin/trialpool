@@ -6,13 +6,13 @@ failure path the real launcher should never take can be exercised too.
 
 from __future__ import annotations
 
-import asyncio
 import errno
 import json
 import math
 import struct
+import sys
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 import anyio
@@ -24,241 +24,36 @@ from inspect_ai.util import (
 )
 from inspect_ai.util._sandbox.limits import override_max_exec_output_size
 
+from tests.unit.launcher_fake import (
+    BIND_FRAGMENT,
+    INSTANCE,
+    OTHER,
+    REFUSE,
+    VERIFIED,
+    FakeProcess,
+    FakeTransport,
+    HostEOF,
+    Launcher,
+    Script,
+    Spawner,
+    doc,
+    err,
+    exec_script,
+    make_core,
+    parse_tlv,
+    u64,
+)
 from trialpool import core as core_mod
 from trialpool import protocol as p
 from trialpool.core import CoreSettings, SandboxCore
 from trialpool.errors import ConfigurationError, TransportError
-from trialpool.transport.base import LauncherProcess, Transport, TransportStartError
-
-INSTANCE = bytes(range(32))
-OTHER = bytes(range(1, 33))
-VERIFIED = {"verified": True, "survivors": 0}
-BIND_FRAGMENT = p.MAX_BIND + p.FRAME_HEAD_LEN
-
-
-class HostEOF(Exception):
-    def __init__(self, partial: bool) -> None:
-        super().__init__("host closed input" + (" inside a frame" if partial else ""))
-        self.partial = partial
-
-
-def parse_tlv(payload: bytes) -> dict[int, list[bytes]]:
-    assert payload[:2] == b"\x00\x01"
-    out: dict[int, list[bytes]] = {}
-    i = 2
-    while i < len(payload):
-        tag, n = struct.unpack_from(">BI", payload, i)
-        out.setdefault(tag, []).append(payload[i + 5 : i + 5 + n])
-        i += 5 + n
-    assert i == len(payload)
-    return out
-
-
-def u64(v: bytes) -> int:
-    return int(struct.unpack(">Q", v)[0])
-
-
-def doc(op: str | None, status: str, **kw: Any) -> dict[str, Any]:
-    d: dict[str, Any] = {
-        "v": 1,
-        "op": op,
-        "status": status,
-        "exit_code": None,
-        "signal": None,
-        "effects": "possible",
-        "error": None,
-        "cleanup": None,
-        "probe": None,
-    }
-    d.update(kw)
-    return d
-
-
-def err(kind: str, code: int | None = None, syscall: str | None = None) -> dict[str, Any]:
-    return {"kind": kind, "errno": code, "syscall": syscall}
-
-
-class Launcher:
-    """The launcher end of one session."""
-
-    def __init__(self) -> None:
-        self.h2l_send, self.h2l_recv = anyio.create_memory_object_stream[bytes](math.inf)
-        self.l2h_send, self.l2h_recv = anyio.create_memory_object_stream[bytes](math.inf)
-        self.buf = bytearray()
-        self.exited = anyio.Event()
-        self.status: int | None = 0
-        self.frames: list[tuple[int, bytes]] = []
-        self.host_eof = False
-
-    async def frame(self) -> tuple[int, bytes]:
-        while True:
-            if len(self.buf) >= 5:
-                t, n = struct.unpack_from(">BI", self.buf)
-                if len(self.buf) >= 5 + n:
-                    payload = bytes(self.buf[5 : 5 + n])
-                    del self.buf[: 5 + n]
-                    self.frames.append((t, payload))
-                    return t, payload
-            try:
-                self.buf += await self.h2l_recv.receive()
-            except (anyio.EndOfStream, anyio.ClosedResourceError):
-                self.host_eof = True
-                raise HostEOF(bool(self.buf)) from None
-
-    async def expect(self, frame_type: int) -> bytes:
-        t, payload = await self.frame()
-        assert t == frame_type, f"expected 0x{frame_type:02x}, got 0x{t:02x}"
-        return payload
-
-    async def send(self, frame_type: int, payload: bytes = b"") -> None:
-        await self.raw(struct.pack(">BI", frame_type, len(payload)) + payload)
-
-    async def raw(self, data: bytes) -> None:
-        try:
-            await self.l2h_send.send(data)
-        except (anyio.BrokenResourceError, anyio.ClosedResourceError):
-            self.host_eof = True
-            raise HostEOF(False) from None
-
-    async def hello(self, instance: bytes = INSTANCE) -> None:
-        await self.send(p.HELLO, b"\x00\x01" + instance)
-
-    async def bind(self) -> dict[int, list[bytes]]:
-        fields = parse_tlv(await self.expect(p.BIND))
-        await self.send(p.READY)
-        return fields
-
-    async def result(self, d: dict[str, Any], status: int | None = 0) -> None:
-        await self.send(p.RESULT, json.dumps(d).encode())
-        await self.finish(status)
-
-    async def finish(self, status: int | None = 0) -> None:
-        await self.l2h_send.aclose()
-        self.status = status
-        self.exited.set()
-
-    def crash(self) -> None:
-        """End the session the way a dead launcher would."""
-        self.l2h_send.close()
-        self.status = None
-        self.exited.set()
-
-    async def start_io(self, credit: int = p.INITIAL_CREDIT) -> None:
-        await self.send(p.STARTED, struct.pack(">I", 4242))
-        await self.send(p.CREDIT, struct.pack(">I", credit))
-
-    async def read_input(self, regrant: bool = True) -> bytes:
-        data = bytearray()
-        while True:
-            t, payload = await self.frame()
-            if t == p.END:
-                return bytes(data)
-            assert t == p.DATA, hex(t)
-            data += payload
-            if regrant:
-                await self.send(p.CREDIT, struct.pack(">I", len(payload)))
-
-
-Script = Callable[[Launcher], Awaitable[None]]
-REFUSE = object()
-
-
-class FakeProcess(LauncherProcess):
-    def __init__(self, side: Launcher, on_send: Callable[[bytes], Awaitable[None]] | None) -> None:
-        self.side = side
-        self.on_send = on_send
-        self.aborted = False
-
-    async def send(self, data: bytes) -> None:
-        if self.on_send is not None:
-            await self.on_send(data)
-        await self.side.h2l_send.send(data)
-
-    async def close_input(self) -> None:
-        await self.side.h2l_send.aclose()
-
-    async def receive(self) -> bytes:
-        try:
-            return await self.side.l2h_recv.receive()
-        except (anyio.EndOfStream, anyio.ClosedResourceError):
-            return b""
-
-    async def receive_stderr(self) -> bytes:
-        return b""
-
-    async def wait(self) -> int | None:
-        await self.side.exited.wait()
-        return self.side.status
-
-    async def abort(self) -> None:
-        self.aborted = True
-        self.side.h2l_send.close()
-        self.side.l2h_recv.close()
-
-
-class Spawner:
-    """Runs launcher scripts as plain asyncio tasks.
-
-    An anyio task group cannot span a pytest-asyncio fixture's setup and
-    teardown, which run in different tasks.
-    """
-
-    def __init__(self) -> None:
-        self.tasks: list[asyncio.Task[None]] = []
-
-    def start_soon(self, fn: Callable[[], Coroutine[Any, Any, None]]) -> None:
-        self.tasks.append(asyncio.get_running_loop().create_task(fn()))
-
-    async def close(self) -> None:
-        for task in self.tasks:
-            task.cancel()
-        results = await asyncio.gather(*self.tasks, return_exceptions=True)
-        failures = [r for r in results if isinstance(r, BaseException)]
-        failures = [r for r in failures if not isinstance(r, asyncio.CancelledError)]
-        if failures:
-            raise failures[0]
-
-
-class FakeTransport(Transport):
-    def __init__(
-        self,
-        tg: Spawner,
-        *scripts: Script | object,
-        on_send: Callable[[bytes], Awaitable[None]] | None = None,
-    ) -> None:
-        self.tg = tg
-        self.scripts = list(scripts)
-        self.sides: list[Launcher] = []
-        self.processes: list[FakeProcess] = []
-        self.on_send = on_send
-
-    @property
-    def sessions(self) -> int:
-        return len(self.sides) + sum(1 for s in self.scripts[: self._started] if s is REFUSE)
-
-    _started = 0
-
-    async def start(self) -> LauncherProcess:
-        script = self.scripts[min(self._started, len(self.scripts) - 1)]
-        self._started += 1
-        if script is REFUSE:
-            raise TransportStartError("refused")
-        side = Launcher()
-        self.sides.append(side)
-
-        async def run() -> None:
-            try:
-                await script(side)  # type: ignore[operator]
-            except HostEOF:
-                pass
-            except BaseException:
-                side.crash()
-                raise
-
-        self.tg.start_soon(run)
-        proc = FakeProcess(side, self.on_send)
-        self.processes.append(proc)
-        return proc
+from trialpool.transport.base import (
+    BindingError,
+    LauncherProcess,
+    Transport,
+    TransportStartError,
+)
+from trialpool.transport.bound import BoundTransport
 
 
 @pytest.fixture
@@ -273,65 +68,6 @@ def fast(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(core_mod, "RESERVE_S", 0.5)
     monkeypatch.setattr(core_mod, "ACK_S", 0.3)
     monkeypatch.setattr(core_mod, "RETRY_BACKOFF_S", (0.01, 0.01))
-
-
-def make_core(
-    transport: Transport,
-    *,
-    lifetime: float = 3600,
-    instance: bytes | None = INSTANCE,
-    no_new_privs: bool = True,
-    connect_timeout: float = 2,
-    before_header: Callable[[], Awaitable[None]] | None = None,
-) -> SandboxCore:
-    fences: list[tuple[str, str]] = []
-
-    async def on_fence(kind: str, reason: str) -> None:
-        fences.append((kind, reason))
-
-    c = SandboxCore(
-        transport,
-        CoreSettings(
-            workdir="/w",
-            connect_timeout_s=connect_timeout,
-            file_timeout_s=300,
-            no_new_privs=no_new_privs,
-        ),
-        lifetime_deadline=time.monotonic() + lifetime,
-        limiter=anyio.Semaphore(8),
-        instance=instance,
-        before_header=before_header,
-        on_fence=on_fence,
-    )
-    c.fences = fences  # type: ignore[attr-defined]
-    return c
-
-
-def exec_script(
-    out: bytes = b"",
-    errb: bytes = b"",
-    code: int = 0,
-    *,
-    want_input: bytes | None = b"",
-    checks: Callable[[dict[int, list[bytes]], dict[int, list[bytes]]], None] | None = None,
-) -> Script:
-    async def script(side: Launcher) -> None:
-        await side.hello()
-        bind = await side.bind()
-        header = parse_tlv(await side.expect(p.HEADER))
-        if checks is not None:
-            checks(bind, header)
-        await side.start_io()
-        data = await side.read_input()
-        if want_input is not None:
-            assert data == want_input
-        if out:
-            await side.send(p.OUT, out)
-        if errb:
-            await side.send(p.ERR, errb)
-        await side.result(doc("exec", "exited", exit_code=code, cleanup=VERIFIED))
-
-    return script
 
 
 # --- happy paths ----------------------------------------------------------------
@@ -563,6 +299,8 @@ async def test_command_timeout(tg: Spawner) -> None:
         (err("file", 21, "openat"), IsADirectoryError, errno.EISDIR),
         (err("file", 40, "openat"), OSError, errno.ELOOP),
         (err("file", 6, "openat"), OSError, errno.ENXIO),
+        # Not TimeoutError, which only the file deadline raises (8).
+        (err("file", 110, "openat"), OSError, errno.ETIMEDOUT),
         (err("usernotsupported"), SandboxUserUnsupportedError, None),
     ],
 )
@@ -581,7 +319,10 @@ async def test_file_errors(
     if host_errno is not None:
         assert isinstance(info.value, OSError)
         assert info.value.errno == host_errno
+        assert info.value.filename == "some file"
         assert "some file" in str(info.value)
+    if exc is OSError:
+        assert type(info.value) is OSError
 
 
 async def test_read_text_binary_and_too_large(tg: Spawner) -> None:
@@ -1339,6 +1080,13 @@ async def test_launcher_failures_with_possible_effects_are_not_retried(
     assert len(transport.sides) == 1
 
 
+def test_budget_stays_on_the_wire_for_an_unbounded_lifetime(tg: Spawner) -> None:
+    c = make_core(FakeTransport(tg, REFUSE))
+    c.lifetime_deadline = math.inf
+    op = core_mod._Op(mode=p.Mode.PROBE, user=None, user_bytes=None)
+    assert c.budget_ms(op) == p.MAX_DURATION_MS
+
+
 def test_budget_accounts_for_fragments_and_file_size() -> None:
     class Sized(Transport):
         max_fragment = BIND_FRAGMENT
@@ -1448,6 +1196,96 @@ async def test_binding_check_mismatch_fences(tg: Spawner, fast: None) -> None:
         await c.exec(["x"])
     assert again.value.kind == "instance_mismatch"
     assert len(transport.sides) == 1
+
+
+@pytest.mark.parametrize(
+    ("error", "fenced", "sessions"),
+    [
+        (BindingError("the pod was replaced"), True, 1),
+        (BindingError("API unavailable", kind="connect", fence=False, retryable=True), False, 3),
+        (BindingError("forbidden", kind="authorization", fence=False), False, 1),
+    ],
+    ids=["mismatch", "retryable", "final"],
+)
+async def test_binding_errors_before_header_fence_only_on_a_mismatch(
+    tg: Spawner, fast: None, error: BindingError, fenced: bool, sessions: int
+) -> None:
+    async def check() -> None:
+        raise error
+
+    transport = FakeTransport(tg, cancel_before_header())
+    c = make_core(transport, before_header=check)
+    with pytest.raises(TransportError) as info:
+        await c.exec(["x"])
+    assert info.value.kind == error.kind
+    assert info.value.retryable is (error.retryable and not error.fence)
+    assert (c.fenced is not None) is fenced
+    assert len(transport.sides) == sessions
+    if fenced:
+        assert c.fences[0][0] == "binding"  # type: ignore[attr-defined]
+
+
+class Inner(Transport):
+    """Counts starts; the bound transport must not reach it after a failed check."""
+
+    def __init__(self) -> None:
+        self.starts = 0
+
+    async def start(self) -> LauncherProcess:
+        self.starts += 1
+        raise TransportStartError("inner transport reached", kind="connect", retryable=False)
+
+
+@pytest.mark.parametrize(
+    ("error", "kind", "retryable", "fenced"),
+    [
+        (BindingError("the claim was deleted or replaced"), "binding", False, True),
+        (
+            BindingError("no answer", kind="connect", fence=False, retryable=True),
+            "connect",
+            True,
+            False,
+        ),
+    ],
+    ids=["mismatch", "unverified"],
+)
+async def test_bound_transport_checks_before_it_opens(
+    tg: Spawner, fast: None, error: BindingError, kind: str, retryable: bool, fenced: bool
+) -> None:
+    calls = 0
+
+    async def verify() -> None:
+        nonlocal calls
+        calls += 1
+        raise error
+
+    inner = Inner()
+    bound = BoundTransport(inner, verify)
+    assert bound.max_fragment == inner.max_fragment
+    with pytest.raises(TransportStartError) as start:
+        await bound.start()
+    assert (start.value.kind, start.value.retryable, start.value.fence) == (kind, retryable, fenced)
+    c = make_core(bound)
+    with pytest.raises(TransportError) as info:
+        await c.exec(["x"])
+    assert info.value.kind == kind
+    assert inner.starts == 0
+    assert (c.fenced is not None) is fenced
+    # Fenced: no further attempt. Unverified: the core's retries ran the check again.
+    assert calls == (2 if fenced else 4)
+
+
+async def test_bound_transport_opens_after_a_passing_check(tg: Spawner, fast: None) -> None:
+    order: list[str] = []
+
+    async def verify() -> None:
+        order.append("verify")
+
+    inner = Inner()
+    with pytest.raises(TransportError):
+        await make_core(BoundTransport(inner, verify)).exec(["x"])
+    assert inner.starts == 1
+    assert order == ["verify"]
 
 
 @pytest.mark.parametrize(
@@ -1592,3 +1430,188 @@ async def test_cancellation_during_a_stalled_write_fences(
     assert writes[-1][:1] == bytes([p.DATA])  # nothing follows a partial frame
     assert c.fenced is not None
     assert c.fences[0][0] == "session_lost"  # type: ignore[attr-defined]
+
+
+# --- start failures, lifetime and undelivered input (DESIGN.md, 5.6, 7.8, 13) -----
+
+
+@pytest.mark.parametrize(
+    ("failure", "kind", "starts", "retryable"),
+    [
+        (
+            TransportStartError("denied", kind="authorization", retryable=False),
+            "authorization",
+            1,
+            False,
+        ),
+        (TransportStartError("pod is gone", kind="binding", retryable=False), "binding", 1, False),
+        (TransportStartError("rate limited"), "connect", 3, True),
+        (OSError("reset before the upgrade"), "connect", 3, True),
+    ],
+    ids=["authorization", "binding", "retryable", "unknown"],
+)
+async def test_start_failures_keep_their_kind_and_retry_flag(
+    tg: Spawner, fast: None, failure: Exception, kind: str, starts: int, retryable: bool
+) -> None:
+    transport = FakeTransport(tg, failure)
+    c = make_core(transport)
+    with pytest.raises(TransportError) as info:
+        await c.exec(["x"])
+    assert (info.value.kind, info.value.retryable) == (kind, retryable)
+    assert transport._started == starts
+    assert c.fenced is None
+
+
+async def test_configuration_errors_from_start_pass_through(tg: Spawner, fast: None) -> None:
+    failure = ConfigurationError("the kubeconfig context names no cluster")
+    transport = FakeTransport(tg, failure)
+    with pytest.raises(ConfigurationError) as info:
+        await make_core(transport).probe(None)
+    assert info.value is failure
+    assert transport._started == 1
+
+
+@pytest.mark.parametrize(
+    "seconds",
+    [10_000_000_000, 1e308, sys.float_info.max, math.inf, p.MAX_DURATION_MS / 1000],
+    ids=["1e10", "1e308", "float-max", "inf", "ceiling"],
+)
+async def test_timeouts_beyond_the_wire_limit_exceed_the_lifetime(
+    tg: Spawner, seconds: float
+) -> None:
+    transport = FakeTransport(tg, exec_script())
+    with pytest.raises(TransportError) as info:
+        await make_core(transport).exec(["x"], timeout=seconds)
+    assert info.value.kind == "lifetime_exceeded"
+    assert transport._started == 0
+
+
+def _short_lifetime(extra: float) -> float:
+    """A lifetime leaving ``extra`` seconds of budget for a one-fragment HEADER."""
+    return core_mod.RESERVE_S + core_mod.FRAGMENT_S + extra
+
+
+async def test_retry_delay_must_fit_the_lifetime(
+    tg: Spawner, fast: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(core_mod, "RETRY_BACKOFF_S", (0.2, 0.2))
+    transport = FakeTransport(tg, REFUSE, exec_script(b"ok"))
+    c = make_core(transport, lifetime=_short_lifetime(0.1))
+    with pytest.raises(TransportError) as info:
+        await c.exec(["x"])
+    assert info.value.kind == "connect"
+    assert transport._started == 1
+
+
+async def test_retry_rechecks_the_lifetime_after_the_delay(
+    tg: Spawner, fast: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(core_mod, "RETRY_BACKOFF_S", (0.3, 0.3))
+    transport = FakeTransport(tg, REFUSE, exec_script(b"ok"))
+    c = make_core(transport)
+    refused = anyio.Event()
+    start = transport.start
+
+    async def counted_start() -> LauncherProcess:
+        refused.set()
+        return await start()
+
+    transport.start = counted_start  # type: ignore[method-assign]
+
+    async def expire_during_the_delay() -> None:
+        await refused.wait()
+        await anyio.sleep(0.1)
+        c.lifetime_deadline = time.monotonic()
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(expire_during_the_delay)
+        with pytest.raises(TransportError) as info:
+            await c.exec(["x"])
+    assert info.value.kind == "connect"
+    assert transport._started == 1
+
+
+async def test_slot_wait_rechecks_the_lifetime(tg: Spawner, fast: None) -> None:
+    transport = FakeTransport(tg, exec_script(b"ok"))
+    c = make_core(transport, lifetime=_short_lifetime(0.3))
+    c.limiter = anyio.Semaphore(1)
+    await c.limiter.acquire()
+    kinds: list[str] = []
+
+    async def call() -> None:
+        with pytest.raises(TransportError) as info:
+            await c.exec(["x"])
+        kinds.append(info.value.kind)
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(call)
+        await anyio.sleep(0.5)  # the lifetime runs out while the call waits
+        c.limiter.release()
+    assert kinds == ["lifetime_exceeded"]
+    assert transport._started == 0
+
+
+def _input_never_arrives(
+    op: str, final: dict[str, Any]
+) -> tuple[Script, Callable[[bytes], Awaitable[None]]]:
+    """The first DATA write fails; the launcher then ends the operation."""
+    writing = anyio.Event()
+
+    async def fail_data(fragment: bytes) -> None:
+        if fragment[0] == p.DATA:
+            writing.set()
+            raise BrokenPipeError("launcher stdin closed")
+
+    async def script(side: Launcher) -> None:
+        await side.hello()
+        await side.bind()
+        await side.expect(p.HEADER)
+        await side.start_io()
+        await writing.wait()
+        if op == "exec":
+            await side.send(p.OUT, b"partial")
+        await side.result(final)
+
+    return script, fail_data
+
+
+@pytest.mark.parametrize("status", ["timeout", "cancelled"])
+@pytest.mark.parametrize("op", ["exec", "write"])
+async def test_deadline_after_undelivered_input_is_infrastructure(
+    tg: Spawner, fast: None, op: str, status: str
+) -> None:
+    script, fail_data = _input_never_arrives(op, doc(op, status, cleanup=VERIFIED))
+    transport = FakeTransport(tg, script, on_send=fail_data)
+    c = make_core(transport)
+    call = (
+        c.exec(["cat"], input=b"data", timeout=5)
+        if op == "exec"
+        else c.write_file("f", b"data", user=None)
+    )
+    with pytest.raises(TransportError) as info:
+        await call
+    assert (info.value.kind, info.value.retryable) == ("write_failed", False)
+    assert "BrokenPipeError" in str(info.value)
+    assert f"ended with {status}" in str(info.value)
+    assert c.fenced is None
+    assert transport.sessions == 1
+
+
+@pytest.mark.parametrize(
+    ("final", "returncode"),
+    [
+        (doc("exec", "exited", exit_code=3, cleanup=VERIFIED), 3),
+        (doc("exec", "signaled", signal=9, cleanup=VERIFIED), 137),
+    ],
+    ids=["exited", "signaled"],
+)
+async def test_own_exit_after_undelivered_input_is_honored(
+    tg: Spawner, fast: None, final: dict[str, Any], returncode: int
+) -> None:
+    script, fail_data = _input_never_arrives("exec", final)
+    transport = FakeTransport(tg, script, on_send=fail_data)
+    c = make_core(transport)
+    result = await c.exec(["head", "-c1"], input=b"data", timeout=5)
+    assert (result.returncode, result.stdout) == (returncode, "partial")
+    assert c.fenced is None
+    assert transport.sessions == 1

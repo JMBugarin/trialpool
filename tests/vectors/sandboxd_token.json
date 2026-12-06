@@ -1,0 +1,83 @@
+{
+  "context": "trialpool/sandboxd/v1",
+  "tokens": [
+    {
+      "seed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "pod_uid": "00000000-0000-0000-0000-000000000000",
+      "container": "task",
+      "token": "XpEdP0c7-hwBxq4xVGk2G_Dry8V92xDH06BTYl2lubs",
+      "digest": "74ffa0ac8aa4b79b25809ca514bc8434d3d9b1621a2d268f345cbd29b99b08f1"
+    },
+    {
+      "seed": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "pod_uid": "7d1c2a63-9f4e-4b8a-8a51-2c6f3e0d9b17",
+      "container": "task",
+      "token": "aMsfjDE7C4uL7eSRwso2sLqKfGFzSYqICazMOBkSP4g",
+      "digest": "7c29cff78586c557810df7328c3aae01c57c3486647d61d703bfbb4333a31766"
+    },
+    {
+      "seed": "__79_Pv6-fj39vX08_Lx8O_u7ezr6uno5-bl5OPi4eA",
+      "pod_uid": "c0ffee00-1234-4abc-9def-0123456789ab",
+      "container": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "token": "pFyvTucDmLh1lujtpdWhm7uMropIyh7c1hZiB5s5wrw",
+      "digest": "dff8a52829adb480470e8e7f7cd61ad487ed2051d60f5df67f908b974818547b"
+    },
+    {
+      "seed": "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo",
+      "pod_uid": "Z9-x",
+      "container": "sandbox-1",
+      "token": "XBOUptwFqvhmhYZKxLxXGlPd1MXY9QECx3NUiwmovoA",
+      "digest": "4deb2a39105e8eec32b4c238da8463d3dc431663da132e33363b488e525c5bc3"
+    }
+  ],
+  "seeds": [
+    {
+      "text": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\n",
+      "valid": true
+    },
+    {
+      "text": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "valid": true
+    },
+    {
+      "text": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+      "valid": false
+    },
+    {
+      "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "valid": false
+    },
+    {
+      "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "valid": false
+    },
+    {
+      "text": "+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/s",
+      "valid": false
+    },
+    {
+      "text": "",
+      "valid": false
+    },
+    {
+      "text": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\n\n",
+      "valid": false
+    },
+    {
+      "text": " AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "valid": false
+    },
+    {
+      "text": "AAECAwQFBgcICQoLDA0O\nDxAREhMUFRYXGBkaGxwdHh8",
+      "valid": false
+    },
+    {
+      "text": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\r\n",
+      "valid": false
+    },
+    {
+      "text": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHhh",
+      "valid": false
+    }
+  ]
+}

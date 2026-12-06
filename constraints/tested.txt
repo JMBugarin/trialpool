@@ -55,12 +55,16 @@ certifi==2026.11.20
     #   kubernetes
     #   kubernetes-asyncio
     #   requests
+cffi==2.1.1
+    # via cryptography
 charset-normalizer==3.5.3
     # via requests
 click==8.5.1
     # via
     #   inspect-ai
     #   uvicorn
+cryptography==51.0.1
+    # via trialpool (pyproject.toml)
 debugpy==1.8.22
     # via inspect-ai
 docstring-parser==0.18.0
@@ -184,6 +188,8 @@ protobuf==7.36.2
     # via k8s-agent-sandbox
 psutil==7.2.2
     # via inspect-ai
+pycparser==3.12
+    # via cffi
 pydantic==2.14.4
     # via
     #   trialpool (pyproject.toml)

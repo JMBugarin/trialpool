@@ -46,21 +46,30 @@ func Compute(uid, container string, nonce []byte) [32]byte {
 	return out
 }
 
+// ReadPodUID reads the Pod UID from the Downward API file.
+func ReadPodUID(podUIDFile string) (string, error) {
+	b, err := os.ReadFile(podUIDFile)
+	if err != nil {
+		return "", fmt.Errorf("read Pod UID: %w", err)
+	}
+	if !podUID.Match(b) {
+		return "", errors.New("malformed Pod UID")
+	}
+	return string(b), nil
+}
+
 // Load reads the Pod UID and nonce and computes the instance.
 func Load(podUIDFile, container, dir string) ([32]byte, error) {
 	var zero [32]byte
-	b, err := os.ReadFile(podUIDFile)
+	uid, err := ReadPodUID(podUIDFile)
 	if err != nil {
-		return zero, fmt.Errorf("read Pod UID: %w", err)
-	}
-	if !podUID.Match(b) {
-		return zero, errors.New("malformed Pod UID")
+		return zero, err
 	}
 	nonce, err := readNonce(dir)
 	if err != nil {
 		return zero, err
 	}
-	return Compute(string(b), container, nonce), nil
+	return Compute(uid, container, nonce), nil
 }
 
 func readNonce(dir string) ([]byte, error) {

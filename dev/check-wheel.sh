@@ -34,12 +34,21 @@ assert any(f.endswith("licenses/LICENSE") for f in shipped), "LICENSE missing"
 print("wheel ok:", version("trialpool"))
 PY
 
+# gc runs and reports an unreadable kubeconfig with exit 1; template check is
+# not implemented yet and says so with exit 2.
 set +e
-venv/bin/trialpool gc --run-id check >/dev/null 2>&1
-status=$?
+KUBECONFIG="$work/missing" venv/bin/trialpool gc --run-id check >"$work/gc.out" 2>&1
+gc_status=$?
+venv/bin/trialpool template check example >"$work/template.out" 2>&1
+template_status=$?
 set -e
-if [ "$status" -ne 2 ]; then
-  echo "console script: expected exit 2 (not implemented), got $status" >&2
+if [ "$gc_status" -ne 1 ] || ! grep -q '^trialpool gc: ' "$work/gc.out"; then
+  echo "console script: gc without a kubeconfig: expected exit 1, got $gc_status" >&2
+  cat "$work/gc.out" >&2
+  exit 1
+fi
+if [ "$template_status" -ne 2 ] || ! grep -q 'not implemented' "$work/template.out"; then
+  echo "console script: expected exit 2 (not implemented), got $template_status" >&2
   exit 1
 fi
 venv/bin/trialpool --version

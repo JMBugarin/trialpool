@@ -11,7 +11,8 @@
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-image=${GO_IMAGE:-golang:1.27-bookworm}
+# Go 1.27.4, pinned by its multi-architecture index digest.
+image=${GO_IMAGE:-golang:1.27-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34}
 race=${TRIALPOOL_ITEST_RACE:-0}
 runtime=${DOCKER_RUNTIME:+--runtime=$DOCKER_RUNTIME}
 

@@ -1,0 +1,543 @@
+{
+ "comment": "Proxy selection from the environment, shared by the Go reference check (launcher/internal/proxyvec) and the Python host (tests/unit/test_kube.py). Each case names the API server URL and the whole environment; proxy is the URL Go's net/http.ProxyFromEnvironment selects (null for a direct connection), and error marks Go's refusal of HTTP_PROXY in a CGI environment. See DESIGN.md section 9.",
+ "cases": [
+  {
+   "url": "https://api.example.com",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128"
+   },
+   "proxy": "http://p:3128"
+  },
+  {
+   "url": "https://api.example.com",
+   "env": {
+    "https_proxy": "http://p:3128"
+   },
+   "proxy": "http://p:3128"
+  },
+  {
+   "url": "https://api.example.com",
+   "env": {
+    "HTTPS_PROXY": "http://upper:1",
+    "https_proxy": "http://lower:1"
+   },
+   "proxy": "http://upper:1"
+  },
+  {
+   "url": "https://api.example.com",
+   "env": {
+    "HTTPS_PROXY": "",
+    "https_proxy": "http://lower:1"
+   },
+   "proxy": "http://lower:1"
+  },
+  {
+   "url": "http://api.example.com",
+   "env": {
+    "HTTP_PROXY": "http://p:3128"
+   },
+   "proxy": "http://p:3128"
+  },
+  {
+   "url": "http://api.example.com",
+   "env": {
+    "http_proxy": "http://p:3128"
+   },
+   "proxy": "http://p:3128"
+  },
+  {
+   "url": "http://api.example.com",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://api.example.com",
+   "env": {
+    "HTTP_PROXY": "http://p:3128"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://api.example.com",
+   "env": {
+    "HTTPS_PROXY": "p:3128"
+   },
+   "proxy": "http://p:3128"
+  },
+  {
+   "url": "https://api.example.com",
+   "env": {
+    "HTTPS_PROXY": "p"
+   },
+   "proxy": "http://p"
+  },
+  {
+   "url": "https://api.example.com",
+   "env": {
+    "HTTPS_PROXY": "http://user:pw@p:3128"
+   },
+   "proxy": "http://user:pw@p:3128"
+  },
+  {
+   "url": "http://api.example.com",
+   "env": {
+    "HTTP_PROXY": "http://p:3128",
+    "REQUEST_METHOD": "GET"
+   },
+   "error": true
+  },
+  {
+   "url": "http://api.example.com",
+   "env": {
+    "REQUEST_METHOD": "GET",
+    "http_proxy": "http://p:3128"
+   },
+   "error": true
+  },
+  {
+   "url": "https://api.example.com",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "REQUEST_METHOD": "GET"
+   },
+   "proxy": "http://p:3128"
+  },
+  {
+   "url": "http://api.example.com",
+   "env": {
+    "HTTP_PROXY": "http://p:3128",
+    "NO_PROXY": "*",
+    "REQUEST_METHOD": "GET"
+   },
+   "error": true
+  },
+  {
+   "url": "http://localhost:8080",
+   "env": {
+    "HTTP_PROXY": "http://p:3128",
+    "REQUEST_METHOD": "GET"
+   },
+   "error": true
+  },
+  {
+   "url": "http://api.example.com",
+   "env": {
+    "REQUEST_METHOD": "GET"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://api.example.com",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "*"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://api.example.com",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "other.org,*"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://api.example.com",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "example.com"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://example.com",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "example.com"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://notexample.com",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "example.com"
+   },
+   "proxy": "http://p:3128"
+  },
+  {
+   "url": "https://example.com",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": ".example.com"
+   },
+   "proxy": "http://p:3128"
+  },
+  {
+   "url": "https://a.example.com",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": ".example.com"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://a.example.com",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "*.example.com"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://example.com",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "*.example.com"
+   },
+   "proxy": "http://p:3128"
+  },
+  {
+   "url": "https://api.example.com:6443",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "api.example.com:6443"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://api.example.com",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "api.example.com:6443"
+   },
+   "proxy": "http://p:3128"
+  },
+  {
+   "url": "https://api.example.com",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "api.example.com:443"
+   },
+   "proxy": null
+  },
+  {
+   "url": "http://api.example.com",
+   "env": {
+    "HTTP_PROXY": "http://p:3128",
+    "NO_PROXY": "api.example.com:80"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://API.Example.COM",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "example.com"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://api.example.com",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "EXAMPLE.COM"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://api.example.com",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": " other.org , example.com "
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://api.example.com",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": ":6443"
+   },
+   "proxy": "http://p:3128"
+  },
+  {
+   "url": "https://api.example.com",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "no_proxy": "example.com"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://api.example.com",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "",
+    "no_proxy": "example.com"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://api.example.com",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "other.org",
+    "no_proxy": "example.com"
+   },
+   "proxy": "http://p:3128"
+  },
+  {
+   "url": "https://10.1.2.3:6443",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "10.0.0.0/8"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://11.1.2.3:6443",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "10.0.0.0/8"
+   },
+   "proxy": "http://p:3128"
+  },
+  {
+   "url": "https://[::ffff:10.1.2.3]:6443",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "10.0.0.0/8"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://[::ffff:10.1.2.3]:6443",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "10.1.2.3"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://10.1.2.3:6443",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "::ffff:10.1.2.3"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://10.1.2.3:6443",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "10.1.2.3:6443"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://10.1.2.3",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "10.1.2.3:6443"
+   },
+   "proxy": "http://p:3128"
+  },
+  {
+   "url": "https://10.1.2.3",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "10.0.0.0/255.0.0.0"
+   },
+   "proxy": "http://p:3128"
+  },
+  {
+   "url": "https://10.1.2.3",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "10.0.0.0/08"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://10.0.0.1",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": ".0.0.1"
+   },
+   "proxy": "http://p:3128"
+  },
+  {
+   "url": "https://10.0.0.1",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "0.0.1"
+   },
+   "proxy": "http://p:3128"
+  },
+  {
+   "url": "https://[2001:db8::1]:6443",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "[2001:db8::1]:6443"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://[2001:db8::1]:6443",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "2001:db8::1"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://[2001:db8::1]:6443",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "[2001:db8::1]"
+   },
+   "proxy": "http://p:3128"
+  },
+  {
+   "url": "https://[2001:db8::5]",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "2001:db8::/32"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://[2001:db9::5]",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "2001:db8::/32"
+   },
+   "proxy": "http://p:3128"
+  },
+  {
+   "url": "https://[fe80::1%25eth0]:6443",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "fe80::/10"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://[fe80::1%25eth0]:6443",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "fe80::1%eth0"
+   },
+   "proxy": "http://p:3128"
+  },
+  {
+   "url": "https://127.0.0.1:6443",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://127.5.5.5:6443",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://[::1]:6443",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://[::ffff:127.0.0.1]:6443",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://localhost:6443",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://LOCALHOST:6443",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128"
+   },
+   "proxy": "http://p:3128"
+  },
+  {
+   "url": "https://LOCALHOST:6443",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "localhost"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://localhost.example.com:6443",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128"
+   },
+   "proxy": "http://p:3128"
+  },
+  {
+   "url": "https://bücher.example",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "xn--bcher-kva.example"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://xn--bcher-kva.example",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "bücher.example"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://api.xn--bcher-kva.example",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": ".bücher.example"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://api.bücher.example",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "*.bücher.example"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://b%C3%BCcher.example",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "xn--bcher-kva.example"
+   },
+   "proxy": null
+  },
+  {
+   "url": "https://bücher.example",
+   "env": {
+    "HTTPS_PROXY": "http://p:3128",
+    "NO_PROXY": "other.example"
+   },
+   "proxy": "http://p:3128"
+  }
+ ]
+}

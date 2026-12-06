@@ -16,18 +16,49 @@ import (
 	"github.com/JMBugarin/trialpool/launcher/internal/config"
 	"github.com/JMBugarin/trialpool/launcher/internal/instance"
 	"github.com/JMBugarin/trialpool/launcher/internal/pathsearch"
+	"github.com/JMBugarin/trialpool/launcher/internal/sandboxd"
 	"golang.org/x/sys/unix"
 )
 
-// Main runs boot with args after the subcommand: "--" then the program's
-// argv. An empty argv waits for SIGTERM or SIGINT and exits 0, which keeps a
-// container alive whose image has no long-running program.
+const usage = "usage: launcher boot [--sandboxd-auth FILE --sandboxd-state DIR] -- [program [args...]]"
+
+// Main runs boot with args after the subcommand: options, "--", then the
+// program's argv. An empty argv waits for SIGTERM or SIGINT and exits 0,
+// which keeps a container alive whose image has no long-running program.
+//
+// For the sandbox-router transport (DESIGN.md, 10.1) the program is sandboxd
+// and two options are set: --sandboxd-auth names the token digest the
+// trusted init container published, which boot appends as
+// --auth-token-sha256; --sandboxd-state names a Pod-lifetime directory where
+// boot creates a start marker by exclusive creation first, so sandboxd starts
+// at most once per Pod.
 func Main(args []string) int {
-	if len(args) == 0 || args[0] != "--" {
-		fmt.Fprintln(os.Stderr, "usage: launcher boot -- [program [args...]]")
+	var authFile, stateDir string
+	for len(args) > 0 && args[0] != "--" {
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, usage)
+			return 2
+		}
+		switch args[0] {
+		case "--sandboxd-auth":
+			authFile = args[1]
+		case "--sandboxd-state":
+			stateDir = args[1]
+		default:
+			fmt.Fprintln(os.Stderr, usage)
+			return 2
+		}
+		args = args[2:]
+	}
+	if len(args) == 0 || (authFile == "") != (stateDir == "") {
+		fmt.Fprintln(os.Stderr, usage)
 		return 2
 	}
 	argv := args[1:]
+	if authFile != "" && len(argv) == 0 {
+		fmt.Fprintln(os.Stderr, "launcher boot: --sandboxd-auth needs the sandboxd program")
+		return 2
+	}
 	cfg, err := config.FromEnv(false)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "launcher boot: %v\n", err)
@@ -36,6 +67,18 @@ func Main(args []string) int {
 	if err := instance.Create(cfg.InstanceDir); err != nil {
 		fmt.Fprintf(os.Stderr, "launcher boot: %v\n", err)
 		return 1
+	}
+	if authFile != "" {
+		digest, err := sandboxd.ReadDigest(authFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "launcher boot: %v\n", err)
+			return 1
+		}
+		if err := sandboxd.MarkStarted(stateDir); err != nil {
+			fmt.Fprintf(os.Stderr, "launcher boot: %v\n", err)
+			return 1
+		}
+		argv = append(append([]string(nil), argv...), sandboxd.DigestFlag+digest)
 	}
 	if os.Getpid() != 1 {
 		// Below another init, still collect this subtree's orphans.

@@ -187,9 +187,10 @@ type vectorFile struct {
 		Payload bval   `json:"payload"`
 	} `json:"hello_reject"`
 	Result []struct {
-		Name      string `json:"name"`
-		JSON      string `json:"json"`
-		Canonical bool   `json:"canonical"`
+		Name      string  `json:"name"`
+		JSON      string  `json:"json"`
+		Canonical bool    `json:"canonical"`
+		Release   *string `json:"release"`
 	} `json:"result"`
 	ResultReject []struct {
 		Name string  `json:"name"`
@@ -353,6 +354,13 @@ func TestVectorsResult(t *testing.T) {
 		if err != nil {
 			t.Errorf("%s: %v", c.Name, err)
 			continue
+		}
+		if c.Release != nil {
+			if r.Probe == nil {
+				t.Errorf("%s: no probe to compare the release with", c.Name)
+			} else if r.Probe.Release != *c.Release {
+				t.Errorf("%s: decoded release %+q, want %+q", c.Name, r.Probe.Release, *c.Release)
+			}
 		}
 		if c.Canonical {
 			b, err := r.Encode()

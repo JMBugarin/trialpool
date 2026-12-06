@@ -260,3 +260,180 @@ func TestBindDeadline(t *testing.T) {
 		t.Fatalf("result %s", describe(r))
 	}
 }
+
+// timedResult reads RESULT and the launcher's exit, timing each from start.
+// The two are timed apart because a race-enabled launcher sleeps 1 s before
+// it exits (GORACE atexit_sleep_ms).
+func timedResult(h *host, start time.Time, timeout time.Duration) (r *proto.Result, answered, exited time.Duration) {
+	h.t.Helper()
+	f := h.next(timeout)
+	answered = time.Since(start)
+	if f.Type != proto.FrameResult {
+		h.t.Fatalf("want RESULT, got 0x%02x %q", f.Type, f.Payload)
+	}
+	r = h.decode(f)
+	h.expectEnd()
+	return r, answered, time.Since(start)
+}
+
+// TestStalledLookupMeetsTheSetupDeadline links a launcher whose identity
+// lookup takes 5 s against a 1 s setup budget. The launcher must answer at
+// the deadline, or at CANCEL, without READY and without starting stage 1,
+// and exit while the lookup is still running (section 5.6).
+func TestStalledLookupMeetsTheSetupDeadline(t *testing.T) {
+	const lookup = 5 * time.Second
+	slow := buildLauncher("launcher-slow-lookup",
+		"-X github.com/JMBugarin/trialpool/launcher/internal/serve.testSetupBudget=1s "+
+			"-X github.com/JMBugarin/trialpool/launcher/internal/serve.testLookupDelay="+lookup.String())
+	idle := func(t *testing.T, r *proto.Result, status, kind string) {
+		t.Helper()
+		gotKind := ""
+		if r.Error != nil {
+			gotKind = r.Error.Kind
+		}
+		if r.Status != status || gotKind != kind || r.Effects != proto.EffectsNone ||
+			r.Cleanup == nil || !r.Cleanup.Verified || r.Cleanup.Survivors == nil || *r.Cleanup.Survivors != 0 {
+			t.Fatalf("result %s", describe(r))
+		}
+	}
+	for _, user := range []string{"", "tpuser"} {
+		t.Run("deadline/"+map[bool]string{true: "default", false: "named"}[user == ""], func(t *testing.T) {
+			h := startServe(t, serveOpts{bin: slow})
+			inst := h.hello()
+			start := time.Now()
+			h.send(proto.FrameBind, bindPayload(proto.ModeExec, user, true, inst))
+			r, answered, exited := timedResult(h, start, 2500*time.Millisecond)
+			if answered > 2*time.Second {
+				t.Fatalf("RESULT after %v against a 1 s setup budget", answered)
+			}
+			if exited >= lookup {
+				t.Fatalf("exit after %v waited for the %v lookup", exited, lookup)
+			}
+			idle(t, r, proto.StatusError, proto.KindDeadline)
+			if log := h.frameLog(); !bytes.Equal(log, []byte{proto.FrameHello, proto.FrameResult}) {
+				t.Fatalf("frames %x, want HELLO then RESULT", log)
+			}
+		})
+	}
+	t.Run("cancel", func(t *testing.T) {
+		h := startServe(t, serveOpts{bin: slow})
+		inst := h.hello()
+		h.send(proto.FrameBind, bindPayload(proto.ModeExec, "tpuser", true, inst))
+		time.Sleep(300 * time.Millisecond)
+		start := time.Now()
+		h.send(proto.FrameCancel, nil)
+		r, answered, exited := timedResult(h, start, time.Second)
+		if answered > 500*time.Millisecond {
+			t.Fatalf("CANCEL answered after %v", answered)
+		}
+		if exited >= lookup-300*time.Millisecond {
+			t.Fatalf("exit after %v waited for the %v lookup", exited, lookup)
+		}
+		idle(t, r, proto.StatusCancelled, "")
+		if log := h.frameLog(); !bytes.Equal(log, []byte{proto.FrameHello, proto.FrameResult}) {
+			t.Fatalf("frames %x, want HELLO then RESULT", log)
+		}
+	})
+}
+
+// waitDiag waits until the launcher's diagnostics contain want.
+func waitDiag(t *testing.T, h *host, want string, timeout time.Duration) {
+	t.Helper()
+	for end := time.Now().Add(timeout); !strings.Contains(h.stderr.String(), want); {
+		if time.Now().After(end) {
+			t.Fatalf("no %q within %v; stderr: %s", want, timeout, h.stderr.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestSetupTransitionsYieldToTheDeadlineAndCancel holds the session at each
+// setup step until the 1 s setup budget has run out or a CANCEL is waiting:
+// after the lookup answers, after stage 1's descriptors are prepared (the
+// last step before the spawn), after stage 1 verifies, and in the writer
+// while READY is queued and not started. Whatever select case brought the
+// session there, stage 0 must end it at the transition: without starting
+// stage 1 at the first two and without READY at the last two (section 5.6).
+func TestSetupTransitionsYieldToTheDeadlineAndCancel(t *testing.T) {
+	const budget, hold = time.Second, 1500 * time.Millisecond
+	link := func(name, delay string, budget time.Duration) string {
+		const pkg = "github.com/JMBugarin/trialpool/launcher/internal/serve."
+		return buildLauncher(name, "-X "+pkg+"testSetupBudget="+budget.String()+" -X "+pkg+delay+"="+hold.String())
+	}
+	spawn := link("launcher-spawn-hold", "testSpawnDelay", budget)
+	prepare := link("launcher-prepare-hold", "testPrepareDelay", budget)
+	ready := link("launcher-ready-hold", "testReadyDelay", budget)
+	readyWrite := link("launcher-ready-write-hold", "testReadyWriteDelay", budget)
+	for _, tc := range []struct {
+		name, bin, where string
+		stage1           bool // whether stage 1 runs before the transition
+		// cancelBin is the launcher for the CANCEL case. The session holds
+		// keep the session from reading until both the deadline and CANCEL
+		// are waiting. The writer hold does not, so its CANCEL case uses a
+		// long budget to keep the deadline out of the race.
+		cancelBin string
+	}{
+		{"spawn", spawn, "before stage 1", false, spawn},
+		{"prepare", prepare, "with stage 1's descriptors prepared", false, prepare},
+		{"ready", ready, "before READY", true, ready},
+		{"ready-write", readyWrite, "READY in the writer", true,
+			link("launcher-ready-write-hold-long", "testReadyWriteDelay", 20*time.Second)},
+	} {
+		check := func(t *testing.T, h *host, r *proto.Result, status, kind string) {
+			t.Helper()
+			gotKind := ""
+			if r.Error != nil {
+				gotKind = r.Error.Kind
+			}
+			if r.Status != status || gotKind != kind || r.Effects != proto.EffectsNone ||
+				r.Cleanup == nil || !r.Cleanup.Verified || r.Cleanup.Survivors == nil || *r.Cleanup.Survivors != 0 {
+				t.Fatalf("result %s", describe(r))
+			}
+			if log := h.frameLog(); !bytes.Equal(log, []byte{proto.FrameHello, proto.FrameResult}) {
+				t.Fatalf("frames %x, want HELLO then RESULT", log)
+			}
+			diag := h.stderr.String()
+			if !strings.Contains(diag, "holding "+tc.where) {
+				t.Fatalf("the launcher never held %s; stderr: %s", tc.where, diag)
+			}
+			if started := strings.Contains(diag, "stage 1 started"); started != tc.stage1 {
+				t.Fatalf("stage 1 started: %v, want %v; stderr: %s", started, tc.stage1, diag)
+			}
+		}
+		for _, v := range []struct {
+			name string
+			mode byte
+			user string
+		}{
+			{"default", proto.ModeExec, ""},
+			{"named", proto.ModeExec, "tpuser"},
+			{"connect", proto.ModeConnect, "tpuser"}, // also prepares a terminal
+		} {
+			t.Run(tc.name+"/deadline/"+v.name, func(t *testing.T) {
+				h := startServe(t, serveOpts{bin: tc.bin})
+				inst := h.hello()
+				start := time.Now()
+				h.send(proto.FrameBind, bindPayload(v.mode, v.user, true, inst))
+				r, answered, _ := timedResult(h, start, hold+3*time.Second)
+				if answered < hold {
+					t.Fatalf("RESULT after %v, before the %v hold ended", answered, hold)
+				}
+				check(t, h, r, proto.StatusError, proto.KindDeadline)
+			})
+		}
+		t.Run(tc.name+"/cancel", func(t *testing.T) {
+			h := startServe(t, serveOpts{bin: tc.cancelBin})
+			inst := h.hello()
+			start := time.Now()
+			h.send(proto.FrameBind, bindPayload(proto.ModeExec, "tpuser", true, inst))
+			waitDiag(t, h, "holding "+tc.where, budget)
+			h.send(proto.FrameCancel, nil)
+			r, answered, _ := timedResult(h, start, hold+3*time.Second)
+			if answered < hold {
+				t.Fatalf("RESULT after %v, before the %v hold ended", answered, hold)
+			}
+			// Termination wins over the deadline and over READY.
+			check(t, h, r, proto.StatusCancelled, "")
+		})
+	}
+}
