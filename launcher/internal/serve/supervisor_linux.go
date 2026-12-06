@@ -42,6 +42,13 @@ type exitInfo struct {
 	committed bool
 }
 
+func (e exitInfo) String() string {
+	if e.signaled {
+		return fmt.Sprintf("signal %d", e.code)
+	}
+	return fmt.Sprintf("exit status %d", e.code)
+}
+
 // outcome is a containment result.
 type outcome struct {
 	verified  bool

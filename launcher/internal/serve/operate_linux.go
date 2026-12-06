@@ -152,8 +152,11 @@ func (s *session) operate(received time.Time) int {
 					started = true // the exec boundary may have been crossed
 					continue
 				}
+				// Stage 1 ended without a record. Nothing ran yet for exec or
+				// a probe, but a file worker may have opened its file, and
+				// opening a FIFO or device can act on it.
 				effects := proto.EffectsNone
-				if s.mode == proto.ModeWrite {
+				if s.mode == proto.ModeRead || s.mode == proto.ModeWrite {
 					effects = proto.EffectsPossible
 				}
 				return s.finishIdle(errorResult(s, proto.KindInternal, effects), false)
@@ -257,6 +260,13 @@ func (s *session) operate(received time.Time) int {
 		}
 		if !isExec && s.exit != nil && statusEOF && pumpsDone == required && (done || fileErr != nil) {
 			break
+		}
+		if !isExec && s.exit != nil && statusEOF && !done && fileErr == nil {
+			// The file worker ended without its final record: the operation
+			// did not finish, and that is the launcher's failure, never the
+			// file deadline.
+			s.diag.printf("launcher: the file worker ended without a result (%s)", s.exit)
+			return s.containAndFinish(errorResult(s, proto.KindInternal, proto.EffectsPossible))
 		}
 		if isExec && s.exit != nil && !drainStarted {
 			drainStarted = true

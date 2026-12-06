@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/JMBugarin/trialpool/launcher/internal/proto"
 )
@@ -177,4 +178,40 @@ func TestWriteDeadline(t *testing.T) {
 	o := run(t, proto.ModeWrite, spec{path: filepath.Join(d, "slow"), budgetMS: 800}, runOpts{noEnd: true})
 	wantStatus(t, o, proto.StatusTimeout)
 	wantVerified(t, o)
+}
+
+// TestFileWorkerLoss kills the file worker as soon as it starts. The lost
+// worker is the launcher's failure, reported at once with containment, never
+// the file deadline.
+func TestFileWorkerLoss(t *testing.T) {
+	d := scratch(t)
+	fifo := filepath.Join(d, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	// Hold both ends so the worker's open succeeds and its I/O stalls.
+	peer, err := os.OpenFile(fifo, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	kill := func(_ *host, pid uint32) {
+		if err := syscall.Kill(int(pid), syscall.SIGKILL); err != nil {
+			t.Error(err)
+		}
+	}
+	eachBuild(t, func(t *testing.T, so serveOpts) {
+		for _, mode := range []byte{proto.ModeRead, proto.ModeWrite} {
+			s := spec{path: fifo, budgetMS: 20000}
+			if mode == proto.ModeRead {
+				s.limit = ptr(uint64(32))
+			}
+			o := run(t, mode, s, runOpts{serve: so, noEnd: true, during: kill})
+			wantError(t, o, proto.KindInternal, 0, proto.EffectsPossible)
+			wantVerified(t, o)
+			if o.elapsed > 5*time.Second {
+				t.Fatalf("mode %d: loss reported after %v", mode, o.elapsed)
+			}
+		}
+	})
 }
