@@ -41,7 +41,7 @@ const (
 
 // Test-build settings, empty in release builds. The integration tests link
 // a launcher with -X .../serve.testSetupBudget=1s and
-// -X .../serve.testLookupDelay=3s to show that a stalled identity lookup
+// -X .../serve.testLookupDelay=5s to show that a stalled identity lookup
 // cannot outlast the setup budget (section 5.6).
 var testSetupBudget, testLookupDelay string
 

@@ -1763,7 +1763,7 @@ Implemented so far:
   `-X .../serve.forceFallback=pidfd,children`, which forces the
   non-pidfd and direct-child containment paths; release builds leave it
   empty. Another links `-X .../serve.testSetupBudget=1s` and
-  `-X .../serve.testLookupDelay=3s` to show that a stalled identity
+  `-X .../serve.testLookupDelay=5s` to show that a stalled identity
   lookup still ends at the setup deadline or at CANCEL, without READY.
   gVisor comes from its release apt channel, and CI logs
   `runsc --version`.
@@ -1810,13 +1810,17 @@ Fix flaky tests before treating them as gate evidence.
 - **Dependencies.** Every directly imported package is declared:
   - `inspect_ai>=0.3.295,<0.4` and `anyio>=4.14.2,<5`;
   - `k8s-agent-sandbox[async,grpc]>=1.0.13,<2`;
-  - `kubernetes_asyncio>=33.3,<37` and `aiohttp>=3.14,<4`;
+  - `kubernetes_asyncio>=34.3.3,<37` and `aiohttp>=3.14,<4`;
   - `grpcio>=1.83`;
   - `pydantic>=2.13` and `pyyaml>=6.0.1`;
   - `opentelemetry-api>=1.44,<2` and `prometheus-client>=0.20`.
 
   Each floor is the lowest version that resolves together with the others,
-  so the declared ranges are the tested ranges. CI tests both the lowest
+  so the declared ranges are the tested ranges. The one exception is
+  `kubernetes_asyncio`, whose floor is behavioural: releases before 34.3
+  log a failed exec credential plugin and fall back to the stale token,
+  where later ones raise, which section 9 relies on (34.3.0 to 34.3.2 are
+  yanked). CI tests both the lowest
   direct versions (`uv --resolution lowest-direct`) and the latest, and
   `constraints/tested.txt` records the latest pin set that passed.
 - **Console script:** `trialpool = trialpool.cli:main`, with `gc`, `connect`

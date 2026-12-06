@@ -261,14 +261,30 @@ func TestBindDeadline(t *testing.T) {
 	}
 }
 
+// timedResult reads RESULT and the launcher's exit, timing each from start.
+// The two are timed apart because a race-enabled launcher sleeps 1 s before
+// it exits (GORACE atexit_sleep_ms).
+func timedResult(h *host, start time.Time, timeout time.Duration) (r *proto.Result, answered, exited time.Duration) {
+	h.t.Helper()
+	f := h.next(timeout)
+	answered = time.Since(start)
+	if f.Type != proto.FrameResult {
+		h.t.Fatalf("want RESULT, got 0x%02x %q", f.Type, f.Payload)
+	}
+	r = h.decode(f)
+	h.expectEnd()
+	return r, answered, time.Since(start)
+}
+
 // TestStalledLookupMeetsTheSetupDeadline links a launcher whose identity
-// lookup takes 3 s against a 1 s setup budget. The launcher must answer at
+// lookup takes 5 s against a 1 s setup budget. The launcher must answer at
 // the deadline, or at CANCEL, without READY and without starting stage 1,
 // and exit while the lookup is still running (section 5.6).
 func TestStalledLookupMeetsTheSetupDeadline(t *testing.T) {
+	const lookup = 5 * time.Second
 	slow := buildLauncher("launcher-slow-lookup",
 		"-X github.com/JMBugarin/trialpool/launcher/internal/serve.testSetupBudget=1s "+
-			"-X github.com/JMBugarin/trialpool/launcher/internal/serve.testLookupDelay=3s")
+			"-X github.com/JMBugarin/trialpool/launcher/internal/serve.testLookupDelay="+lookup.String())
 	idle := func(t *testing.T, r *proto.Result, status, kind string) {
 		t.Helper()
 		gotKind := ""
@@ -286,9 +302,12 @@ func TestStalledLookupMeetsTheSetupDeadline(t *testing.T) {
 			inst := h.hello()
 			start := time.Now()
 			h.send(proto.FrameBind, bindPayload(proto.ModeExec, user, true, inst))
-			r := h.result(2500 * time.Millisecond)
-			if el := time.Since(start); el > 2*time.Second {
-				t.Fatalf("RESULT after %v against a 1 s setup budget", el)
+			r, answered, exited := timedResult(h, start, 2500*time.Millisecond)
+			if answered > 2*time.Second {
+				t.Fatalf("RESULT after %v against a 1 s setup budget", answered)
+			}
+			if exited >= lookup {
+				t.Fatalf("exit after %v waited for the %v lookup", exited, lookup)
 			}
 			idle(t, r, proto.StatusError, proto.KindDeadline)
 			if log := h.frameLog(); !bytes.Equal(log, []byte{proto.FrameHello, proto.FrameResult}) {
@@ -303,9 +322,12 @@ func TestStalledLookupMeetsTheSetupDeadline(t *testing.T) {
 		time.Sleep(300 * time.Millisecond)
 		start := time.Now()
 		h.send(proto.FrameCancel, nil)
-		r := h.result(time.Second)
-		if el := time.Since(start); el > 500*time.Millisecond {
-			t.Fatalf("CANCEL answered after %v", el)
+		r, answered, exited := timedResult(h, start, time.Second)
+		if answered > 500*time.Millisecond {
+			t.Fatalf("CANCEL answered after %v", answered)
+		}
+		if exited >= lookup-300*time.Millisecond {
+			t.Fatalf("exit after %v waited for the %v lookup", exited, lookup)
 		}
 		idle(t, r, proto.StatusCancelled, "")
 		if log := h.frameLog(); !bytes.Equal(log, []byte{proto.FrameHello, proto.FrameResult}) {
